@@ -386,6 +386,119 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertEqual(selected["summary"]["current_order_status"], "pending")
         self.assertEqual(selected["summary"]["current_order_pending_reason"], "SKU 被遮挡")
 
+    def test_invalid_pending_record_fails_closed_without_deleting_source_files(self):
+        source_path = self.create_excel(
+            "damaged-pending.xlsx",
+            [["SO-1131", "SKU-A", 1, "商品 A"]],
+        )
+        service = self.create_service()
+        summary = service.load_excel(source_path, wave_name="安全恢复波次")
+        wave_id = summary["waves"][0]["wave_id"]
+        service.start()
+        service.scan("SO-1131")
+        service.confirm_current_item("SKU-A")
+        service.mark_current_order_pending("SKU 被遮挡")
+
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        payload["pending_orders"][0]["reason"] = "非法待处理原因"
+        damaged_state = json.dumps(payload, ensure_ascii=False)
+        self.state_path.write_text(damaged_state, encoding="utf-8")
+
+        restored = self.create_service()
+        restored_summary = restored.summary()
+
+        self.assertFalse(restored_summary["loaded"])
+        self.assertEqual(restored_summary["wave_count"], 0)
+        self.assertEqual(restored_summary["direct_release_order_count"], 0)
+        self.assertIn("恢复失败", restored_summary["last_persist_error"])
+        self.assertIn("不可信", restored_summary["last_persist_error"])
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), damaged_state)
+        self.assertTrue(source_path.exists())
+
+        attempts = (
+            restored.start(),
+            restored.scan("SO-1131"),
+            restored.select_wave(wave_id),
+        )
+        for attempt in attempts:
+            with self.subTest(status=attempt["status"]):
+                self.assertNotEqual(attempt.get("result"), "pass")
+                self.assertFalse(attempt.get("release_ready", False))
+                self.assertEqual(
+                    attempt["summary"]["direct_release_order_count"],
+                    0,
+                )
+                self.assertIn("恢复失败", attempt["summary"]["last_persist_error"])
+
+    def test_restart_restores_selected_wave_without_starting_session(self):
+        first_path = self.create_excel("selected-first.xlsx", [["SO-1132", "SKU-A", 1, "商品 A"]])
+        second_path = self.create_excel("selected-second.xlsx", [["SO-1133", "SKU-B", 1, "商品 B"]])
+        service = self.create_service()
+        first_summary = service.load_excel(first_path, wave_name="第一波")
+        first_wave_id = first_summary["waves"][0]["wave_id"]
+        service.load_excel(second_path, wave_name="第二波")
+        service.select_wave(first_wave_id)
+
+        restored = self.create_service()
+        summary = restored.summary()
+
+        self.assertEqual(summary["current_wave_id"], first_wave_id)
+        self.assertFalse(summary["active"])
+        self.assertFalse(summary["paused"])
+        self.assertEqual(summary["current_order"], "")
+
+    def test_invalid_restored_current_wave_is_cleared_with_chinese_repair_notice(self):
+        source_path = self.create_excel("invalid-wave.xlsx", [["SO-1134", "SKU-A", 1, "商品 A"]])
+        service = self.create_service()
+        service.load_excel(source_path)
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        payload["current_wave_id"] = "missing-wave"
+        self.state_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+        restored = self.create_service()
+        summary = restored.summary()
+
+        self.assertTrue(summary["loaded"])
+        self.assertEqual(summary["current_wave_id"], "")
+        self.assertIn("当前波次", summary["last_persist_error"])
+        self.assertIn("安全清空", summary["last_persist_error"])
+
+    def test_unique_order_selection_log_is_persisted_immediately(self):
+        source_path = self.create_excel("selection-log.xlsx", [["SO-1135", "SKU-A", 1, "商品 A"]])
+        service = self.create_service()
+        service.load_excel(source_path, wave_name="选单日志波次")
+        service.start()
+        selected = service.scan("SO-1135")
+        self.assertEqual(selected["status"], "order_selected")
+
+        restored = self.create_service()
+
+        self.assertTrue(any(
+            log.get("order_number") == "SO-1135" and "选中出库单" in log.get("result", "")
+            for log in restored.summary()["recent_logs"]
+        ))
+
+    def test_duplicate_order_wave_selection_log_is_persisted_immediately(self):
+        first_path = self.create_excel("duplicate-first.xlsx", [["SO-1136", "SKU-A", 1, "商品 A"]])
+        second_path = self.create_excel("duplicate-second.xlsx", [["SO-1136", "SKU-B", 1, "商品 B"]])
+        service = self.create_service()
+        service.load_excel(first_path, wave_name="重复第一波")
+        second_summary = service.load_excel(second_path, wave_name="重复第二波")
+        second_wave_id = second_summary["waves"][-1]["wave_id"]
+        service.start()
+        selection = service.scan("SO-1136")
+        self.assertEqual(selection["status"], "wave_selection_required")
+        service.select_wave_for_current_order(second_wave_id)
+
+        restored = self.create_service()
+        summary = restored.summary()
+
+        self.assertEqual(summary["current_wave_id"], second_wave_id)
+        self.assertTrue(any(
+            log.get("order_number") == "SO-1136" and "重复第二波" in log.get("result", "")
+            for log in summary["recent_logs"]
+        ))
+
     def test_partial_confirmation_reports_remaining_items_without_release(self):
         source_path = self.create_excel("partial.xlsx", [
             ["SO-1400", "SKU-A", 1, "商品 A"],

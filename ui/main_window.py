@@ -1265,6 +1265,7 @@ class MainWindow(QMainWindow):
         self.play_click_sound()
         result = self.scan_service.start()
         if result.get("status") == "error":
+            self.apply_scan_result(result)
             self.play_error_sound()
             show_warning(self, "提示", result.get("message", "请先导入 Excel。"))
             return
@@ -1395,7 +1396,12 @@ class MainWindow(QMainWindow):
         self.scan_success_time.setText("扫描时间  " + result.get("time", time.strftime("%H:%M:%S")))
 
         status = result.get("status")
-        if status in ("wave_selection_required", "wave_selection_cancelled"):
+        restore_error = str(summary.get("last_persist_error", "") or "")
+        if "恢复失败" in restore_error:
+            self.scan_status_badge.setText("● 验单状态恢复失败")
+            self.scan_current_result.setText(restore_error)
+            self.set_scan_status_visual("persistent_block", "恢复失败", restore_error)
+        elif status in ("wave_selection_required", "wave_selection_cancelled"):
             self.set_scan_status_visual(
                 "block",
                 "不可放行",
@@ -1529,6 +1535,7 @@ class MainWindow(QMainWindow):
         active = bool(summary.get("active"))
         paused = bool(summary.get("paused"))
         restore_error = str(summary.get("last_persist_error", "") or "")
+        restore_failed = "恢复失败" in restore_error
         self.refresh_scan_detail_table(
             items,
             confirmation_enabled=active and not paused,
@@ -1537,7 +1544,7 @@ class MainWindow(QMainWindow):
         self.scan_pause_button.setEnabled(loaded and active)
         self.scan_pause_button.setText("继续" if paused else "暂停")
         self.scan_clear_button.setEnabled(loaded)
-        if first_refresh and restore_error:
+        if first_refresh and restore_failed:
             self.scan_status_badge.setText("● 验单状态恢复失败")
         elif active:
             self.scan_status_badge.setText("● 已暂停" if paused else "● 验单中")
@@ -1548,7 +1555,7 @@ class MainWindow(QMainWindow):
         else:
             self.scan_status_badge.setText("● 等待导入 Excel")
         if first_refresh:
-            if restore_error:
+            if restore_failed:
                 self.scan_current_result.setText(restore_error)
                 self.set_scan_status_visual(
                     "persistent_block",
@@ -1737,8 +1744,13 @@ class MainWindow(QMainWindow):
         paused = bool(summary.get("paused"))
         order_status = summary.get("current_order_status", "none")
         pending_reason = str(summary.get("current_order_pending_reason", "") or "")
+        restore_error = str(summary.get("last_persist_error", "") or "")
 
-        if paused:
+        if "恢复失败" in restore_error:
+            self.scan_status_badge.setText("● 验单状态恢复失败")
+            result_text = restore_error
+            visual = ("persistent_block", "恢复失败", restore_error)
+        elif paused:
             result_text = "已暂停"
             visual = ("paused", "已暂停", "当前已暂停，不可继续确认。")
         elif not active:

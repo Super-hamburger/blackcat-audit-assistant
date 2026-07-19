@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from copy import deepcopy
@@ -508,6 +509,55 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             self.assertIn("不可放行", window.scan_gate_sub.text())
             self.assertIn("SKU 被遮挡", window.scan_gate_sub.text())
             self.assertNotEqual(window.scan_gate_icon.text(), "✓")
+
+    def test_invalid_pending_restore_stays_blocked_through_window_actions(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "damaged-pending.xlsx", [
+                ["SO-DAMAGED", "SKU-A", 1, "商品 A"],
+            ])
+            state_path = Path(root) / "scan-state.json"
+            service = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            summary = service.load_excel(source_path, wave_name="损坏待处理波次")
+            wave_id = summary["waves"][0]["wave_id"]
+            service.start()
+            service.scan("SO-DAMAGED")
+            service.confirm_current_item("SKU-A")
+            service.mark_current_order_pending("SKU 被遮挡")
+
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+            payload["pending_orders"][0]["reason"] = "非法待处理原因"
+            damaged_state = json.dumps(payload, ensure_ascii=False)
+            state_path.write_text(damaged_state, encoding="utf-8")
+
+            restored = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            window = self.make_window_with_service(restored)
+            window.play_scan_error_sound = lambda: None
+            window.play_error_sound = lambda: None
+            window.play_click_sound = lambda: None
+
+            def assert_persistent_restore_block():
+                self.assertEqual(window.scan_gate_status.text(), "恢复失败")
+                self.assertNotEqual(window.scan_gate_icon.text(), "✓")
+                self.assertIn("恢复失败", window.scan_current_result.text())
+                self.assertEqual(restored.summary()["direct_release_order_count"], 0)
+
+            assert_persistent_restore_block()
+            with patch("ui.main_window.show_warning"):
+                window.start_scan_session()
+            assert_persistent_restore_block()
+
+            window.scan_input.setText("SO-DAMAGED")
+            window.handle_scan_input()
+            assert_persistent_restore_block()
+
+            window.apply_scan_result(restored.select_wave(wave_id))
+            assert_persistent_restore_block()
+            QTest.qWait(1400)
+            self.application.processEvents()
+            assert_persistent_restore_block()
+
+            self.assertEqual(state_path.read_text(encoding="utf-8"), damaged_state)
+            self.assertTrue(source_path.exists())
 
 
 if __name__ == "__main__":

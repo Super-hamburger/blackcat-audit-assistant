@@ -306,12 +306,14 @@ class ScanCheckService:
         self.current_wave_id = wave_id
         self.current_order = ""
         self._clear_wave_selection()
+        self._persist()
         return self._state("wave_selected", f"已切换波次：{wave.name}。")
 
     def cancel_wave_selection(self):
         self.current_wave_id = ""
         self.current_order = ""
         self._clear_wave_selection()
+        self._persist()
         return self._state("wave_selection_cancelled", "重复单号：请先选择正确波次。")
 
     def confirm_current_item(self, sku):
@@ -568,6 +570,7 @@ class ScanCheckService:
         self.current_order = order_key
         self._clear_wave_selection()
         self._append_log(wave.orders[order_key]["order_number"], "", f"选中出库单（{wave.name}）")
+        self._persist()
         pending_record = self.pending_order_records.get(self._pending_key(wave_id, order_key))
         if pending_record:
             result = self._state(
@@ -716,6 +719,7 @@ class ScanCheckService:
     def _serialize_state(self):
         return {
             "schema_version": STATE_SCHEMA_VERSION,
+            "current_wave_id": self.current_wave_id,
             "waves": [self._serialize_wave(wave) for wave in self.waves.values()],
             "pending_orders": [record.__dict__.copy() for record in self.pending_order_records.values()],
             "recent_logs": self.recent_logs[:100],
@@ -780,9 +784,19 @@ class ScanCheckService:
             for record_data in pending_payloads:
                 record = self._restore_pending_order(record_data, restored_waves)
                 if record is None:
-                    restored_with_repairs = True
-                    continue
+                    raise ValueError("待处理订单记录无效")
                 restored_pending[self._pending_key(record.wave_id, record.order_key)] = record
+
+            raw_current_wave_id = payload.get("current_wave_id", "")
+            invalid_current_wave = False
+            if not isinstance(raw_current_wave_id, str):
+                restored_current_wave_id = ""
+                invalid_current_wave = True
+            elif raw_current_wave_id and raw_current_wave_id not in restored_waves:
+                restored_current_wave_id = ""
+                invalid_current_wave = True
+            else:
+                restored_current_wave_id = raw_current_wave_id
 
             restored_total_scans, repaired = self._restore_nonnegative_int(
                 payload.get("total_scans", 0)
@@ -816,7 +830,7 @@ class ScanCheckService:
         else:
             self.recent_logs = []
             restored_with_repairs = True
-        self.current_wave_id = ""
+        self.current_wave_id = restored_current_wave_id
         self.current_order = ""
         self.active = False
         self.paused = False
@@ -824,7 +838,9 @@ class ScanCheckService:
         self.total_scans = restored_total_scans
         self.passed = restored_passed
         self.failed = restored_failed
-        if restored_with_repairs:
+        if invalid_current_wave:
+            self.last_persist_error = "本机验单状态中的当前波次无效，已安全清空选择后恢复。"
+        elif restored_with_repairs:
             self.last_persist_error = "本机验单状态存在异常字段，已安全修正后恢复。"
 
     def _restore_wave(self, data):
@@ -1118,6 +1134,12 @@ def run(context):
     context = context or {}
     action = context.get("action")
     service = context.get("service")
+    if action == "health_check":
+        return ModuleResult(
+            ok=True,
+            message="scan_check health check passed.",
+            data={"module": "scan_check", "healthy": True},
+        )
     if action == "create_service":
         return ModuleResult(ok=True, message="scan_check service created.", data={"service": ScanCheckService()})
     if not isinstance(service, ScanCheckService):

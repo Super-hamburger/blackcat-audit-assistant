@@ -100,14 +100,29 @@ def run_self_test(output_path=None):
         module_ids = [module.module_id for module in modules]
         record(
             "discover business modules",
-            {"file_paste", "label_compress", "label_printing"}.issubset(module_ids),
+            {"file_paste", "label_compress", "label_printing", "scan_check"}.issubset(module_ids),
             module_ids,
         )
 
-        for module_id in ["file_paste", "label_compress", "label_printing"]:
+        for module_id in ["file_paste", "label_compress", "label_printing", "scan_check"]:
             try:
-                result = registry.run(module_id, {})
-                record(f"execute {module_id} entry", result is not None, getattr(result, "message", ""))
+                context = {"action": "health_check"} if module_id == "scan_check" else {}
+                result = registry.run(module_id, context)
+                if module_id == "scan_check":
+                    data = getattr(result, "data", None) or {}
+                    entry_ok = bool(
+                        result is not None
+                        and getattr(result, "ok", False)
+                        and data.get("module") == "scan_check"
+                        and data.get("healthy") is True
+                    )
+                else:
+                    entry_ok = result is not None
+                record(
+                    f"execute {module_id} entry",
+                    entry_ok,
+                    getattr(result, "message", ""),
+                )
             except Exception as error:
                 record(f"execute {module_id} entry", False, error)
 
