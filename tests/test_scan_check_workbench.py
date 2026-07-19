@@ -588,7 +588,8 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
                 self.assertIn("本机验单状态保存失败", visible_text)
                 self.assertEqual(window.scan_gate_status.text(), "保存失败")
                 self.assertNotEqual(window.scan_gate_icon.text(), "✓")
-                self.assertNotIn("可放行", window.scan_current_result.text())
+                self.assertIn("不可放行", window.scan_current_result.text())
+                self.assertNotIn("可以放行", window.scan_current_result.text())
                 wave_label = window.scan_wave_selector.itemText(1)
                 self.assertIn("可放行 0", wave_label)
                 self.assertNotIn("可放行 1", wave_label)
@@ -597,6 +598,124 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             QTest.qWait(1400)
             self.application.processEvents()
             assert_persistent_save_block()
+
+    def test_clear_failure_stays_red_and_restart_reads_safety_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "clear-save-failure.xlsx", [
+                ["SO-CLEAR-SAVE", "SKU-CLEAR-SAVE", 1, "清空失败商品"],
+            ])
+            state_path = Path(root) / "scan-state.json"
+            state_store = ScanCheckStateStore(state_path)
+            service = ScanCheckService(state_store=state_store)
+            service.load_excel(source_path, wave_name="清空失败波次")
+            service.start()
+            service.scan("SO-CLEAR-SAVE")
+            completed = service.confirm_current_item("SKU-CLEAR-SAVE")
+            window = self.make_window_with_service(service)
+            window.apply_scan_result(completed)
+            self.assertEqual(window.scan_gate_icon.text(), "✓")
+
+            with (
+                patch("ui.main_window.QMessageBox.question", return_value=QMessageBox.Yes),
+                patch.object(state_store, "clear", side_effect=OSError("state file locked")),
+                patch("ui.main_window.show_warning"),
+            ):
+                window.clear_scan_data()
+
+            def assert_persistent_clear_block(target_window, target_service):
+                visible_text = " | ".join((
+                    target_window.scan_status_badge.text(),
+                    target_window.scan_gate_status.text(),
+                    target_window.scan_gate_sub.text(),
+                    target_window.scan_current_result.text(),
+                ))
+                self.assertIn("本机验单状态", visible_text)
+                self.assertIn("不可放行", visible_text)
+                self.assertEqual(target_window.scan_gate_status.text(), "保存失败")
+                self.assertNotEqual(target_window.scan_gate_icon.text(), "✓")
+                self.assertTrue(target_service.summary()["persist_failed"])
+                self.assertEqual(target_service.summary()["direct_release_order_count"], 0)
+
+            assert_persistent_clear_block(window, service)
+            QTest.qWait(1400)
+            self.application.processEvents()
+            assert_persistent_clear_block(window, service)
+
+            restarted = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            restarted_window = self.make_window_with_service(restarted)
+            assert_persistent_clear_block(restarted_window, restarted)
+
+    def test_pending_save_failure_restart_stays_red_until_original_state_is_saved(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "pending-save-failure.xlsx", [
+                ["SO-PENDING-LOCK", "SKU-PENDING-LOCK", 1, "待处理锁商品"],
+            ])
+            state_path = Path(root) / "scan-state.json"
+            state_store = ScanCheckStateStore(state_path)
+            service = ScanCheckService(state_store=state_store)
+            summary = service.load_excel(source_path, wave_name="待处理锁波次")
+            wave_id = summary["waves"][0]["wave_id"]
+            service.start()
+            service.scan("SO-PENDING-LOCK")
+            completed = service.confirm_current_item("SKU-PENDING-LOCK")
+            window = self.make_window_with_service(service)
+            window.apply_scan_result(completed)
+
+            with patch.object(
+                state_store,
+                "save",
+                side_effect=OSError("state file locked"),
+            ):
+                window.scan_pending_reason.setCurrentText("SKU 被遮挡")
+                window.mark_scan_order_pending()
+
+            self.assertEqual(window.scan_gate_status.text(), "保存失败")
+            self.assertNotEqual(window.scan_gate_icon.text(), "✓")
+            self.assertEqual(service.summary()["direct_release_order_count"], 0)
+
+            restarted_store = ScanCheckStateStore(state_path)
+            restarted = ScanCheckService(state_store=restarted_store)
+            restarted_window = self.make_window_with_service(restarted)
+            self.assertEqual(restarted_window.scan_gate_status.text(), "保存失败")
+            self.assertNotEqual(restarted_window.scan_gate_icon.text(), "✓")
+            self.assertEqual(restarted.summary()["direct_release_order_count"], 0)
+
+            restarted.start()
+            with patch.object(
+                restarted_store,
+                "save",
+                side_effect=OSError("state file locked"),
+            ):
+                restarted_window.apply_scan_result(restarted.scan("SO-PENDING-LOCK"))
+            self.assertEqual(restarted_window.scan_gate_status.text(), "保存失败")
+            self.assertNotEqual(restarted_window.scan_gate_icon.text(), "✓")
+            self.assertEqual(restarted.summary()["direct_release_order_count"], 0)
+
+            recovered = service.select_wave(wave_id)
+            window.apply_scan_result(recovered)
+            self.assertFalse(recovered["persist_failed"])
+
+            final_restart = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            final_window = self.make_window_with_service(final_restart)
+            final_restart.start()
+            final_window.apply_scan_result(final_restart.scan("SO-PENDING-LOCK"))
+            self.assertFalse(final_restart.summary()["persist_failed"])
+            self.assertEqual(final_restart.summary()["pending_order_count"], 1)
+            self.assertEqual(final_restart.summary()["direct_release_order_count"], 0)
+            self.assertEqual(final_window.scan_gate_status.text(), "待处理")
+            self.assertNotEqual(final_window.scan_gate_icon.text(), "✓")
+
+    def test_lock_only_restart_keeps_clear_button_available_for_recovery(self):
+        with tempfile.TemporaryDirectory() as root:
+            state_store = ScanCheckStateStore(Path(root) / "scan-state.json")
+            state_store.save_safety_lock("本机验单状态保存失败，当前状态不可放行。")
+            service = ScanCheckService(state_store=state_store)
+
+            window = self.make_window_with_service(service)
+
+            self.assertFalse(service.loaded)
+            self.assertTrue(service.summary()["persist_failed"])
+            self.assertTrue(window.scan_clear_button.isEnabled())
 
     def test_cross_order_and_cross_sku_restore_stay_red_in_real_window(self):
         cases = (

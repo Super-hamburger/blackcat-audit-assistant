@@ -1559,7 +1559,7 @@ class MainWindow(QMainWindow):
         self.scan_start_button.setEnabled(loaded and not active)
         self.scan_pause_button.setEnabled(loaded and active)
         self.scan_pause_button.setText("继续" if paused else "暂停")
-        self.scan_clear_button.setEnabled(loaded)
+        self.scan_clear_button.setEnabled(loaded or persist_failed)
         if persist_failed:
             self.scan_status_badge.setText("● 本机验单状态保存失败")
         elif first_refresh and restore_failed:

@@ -26,9 +26,9 @@ class FailingClearStateStore(ScanCheckStateStore):
 
 
 class ToggleFailingSaveStateStore(ScanCheckStateStore):
-    def __init__(self, path):
+    def __init__(self, path, fail_saves=False):
         super().__init__(path)
-        self.fail_saves = False
+        self.fail_saves = fail_saves
 
     def save(self, payload):
         if self.fail_saves:
@@ -36,11 +36,22 @@ class ToggleFailingSaveStateStore(ScanCheckStateStore):
         super().save(payload)
 
 
+class FailingSafetyLockStateStore(ToggleFailingSaveStateStore):
+    def save_safety_lock(self, reason):
+        raise OSError("safety lock unavailable")
+
+
+class FailingSafetyLockClearStateStore(ToggleFailingSaveStateStore):
+    def clear_safety_lock(self):
+        raise OSError("safety lock cannot be removed")
+
+
 class ScanCheckMultiWaveTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self.state_path = self.root / "runtime" / "scan_check_state.json"
+        self.safety_lock_path = self.state_path.with_name("scan_check_state_safety_lock.json")
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -214,6 +225,8 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
 
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["result"], "block")
+        self.assertTrue(result["persist_failed"])
+        self.assertFalse(result["release_ready"])
         self.assertIn("state file locked", result["message"])
         after = service.summary()
         for key in (
@@ -229,7 +242,30 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         ):
             self.assertEqual(after[key], before[key], key)
         self.assertTrue(self.state_path.exists())
+        self.assertTrue(self.safety_lock_path.exists())
+        self.assertEqual(after["direct_release_order_count"], 0)
+        self.assertEqual(after["current_order_status"], "persist_failed")
+        self.assertEqual(after["waves"][0]["completed_order_count"], 0)
         self.assertIn("state file locked", after["last_persist_error"])
+
+        lock_payload = json.loads(self.safety_lock_path.read_text(encoding="utf-8"))
+        self.assertIn("本机验单状态清空失败", lock_payload["reason"])
+        self.assertTrue(lock_payload["created_at"])
+
+        restarted = ScanCheckService(
+            state_store=ToggleFailingSaveStateStore(self.state_path, fail_saves=True)
+        )
+        restarted_summary = restarted.summary()
+        self.assertTrue(restarted_summary["persist_failed"])
+        self.assertEqual(restarted_summary["direct_release_order_count"], 0)
+        self.assertEqual(restarted_summary["waves"][0]["completed_order_count"], 0)
+        self.assertIn("不可放行安全锁", restarted_summary["last_persist_error"])
+
+        restarted.start()
+        rescanned = restarted.scan("SO-800")
+        self.assertEqual(rescanned["status"], "persist_failed")
+        self.assertFalse(rescanned["release_ready"])
+        self.assertEqual(rescanned["summary"]["direct_release_order_count"], 0)
 
     def test_restart_restores_scan_counters_without_counting_manual_confirmation_as_scan(self):
         source_path = self.create_excel("statistics.xlsx", [["SO-900", "SKU-S", 1, "商品 S"]])
@@ -640,10 +676,110 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertFalse(recovered["persist_failed"])
         self.assertEqual(recovered["summary"]["last_persist_error"], "")
         self.assertEqual(recovered["summary"]["direct_release_order_count"], 1)
+        self.assertFalse(self.safety_lock_path.exists())
 
         restarted = ScanCheckService(state_store=ScanCheckStateStore(self.state_path))
         self.assertEqual(restarted.summary()["direct_release_order_count"], 1)
         self.assertFalse(restarted.summary()["persist_failed"])
+
+    def test_pending_save_failure_lock_survives_restart_until_full_state_is_saved(self):
+        source_path = self.create_excel(
+            "pending-save-restart.xlsx",
+            [["SO-PENDING-SAVE", "SKU-PENDING-SAVE", 1, "待处理恢复商品"]],
+        )
+        state_store = ToggleFailingSaveStateStore(self.state_path)
+        service = ScanCheckService(state_store=state_store)
+        summary = service.load_excel(source_path, wave_name="待处理保存失败波次")
+        wave_id = summary["waves"][0]["wave_id"]
+        service.start()
+        service.scan("SO-PENDING-SAVE")
+        completed = service.confirm_current_item("SKU-PENDING-SAVE")
+        self.assertTrue(completed["release_ready"])
+
+        state_before_failure = self.state_path.read_text(encoding="utf-8")
+        state_store.fail_saves = True
+        failed = service.mark_current_order_pending("SKU 被遮挡")
+
+        self.assertEqual(failed["status"], "persist_failed")
+        self.assertEqual(failed["result"], "block")
+        self.assertFalse(failed["release_ready"])
+        self.assertTrue(failed["persist_failed"])
+        self.assertEqual(failed["summary"]["direct_release_order_count"], 0)
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), state_before_failure)
+        self.assertTrue(self.safety_lock_path.exists())
+
+        restarted_store = ToggleFailingSaveStateStore(self.state_path, fail_saves=True)
+        restarted = ScanCheckService(state_store=restarted_store)
+        restarted_summary = restarted.summary()
+        self.assertTrue(restarted_summary["persist_failed"])
+        self.assertEqual(restarted_summary["direct_release_order_count"], 0)
+        self.assertEqual(restarted_summary["waves"][0]["completed_order_count"], 0)
+        self.assertIn("SKU 被遮挡", restarted_summary["last_persist_error"])
+
+        restarted.start()
+        rescanned = restarted.scan("SO-PENDING-SAVE")
+        self.assertEqual(rescanned["status"], "persist_failed")
+        self.assertFalse(rescanned["release_ready"])
+        self.assertEqual(rescanned["summary"]["direct_release_order_count"], 0)
+
+        state_store.fail_saves = False
+        recovered = service.select_wave(wave_id)
+
+        self.assertFalse(recovered["persist_failed"])
+        self.assertEqual(recovered["summary"]["pending_order_count"], 1)
+        self.assertEqual(recovered["summary"]["direct_release_order_count"], 0)
+        self.assertFalse(self.safety_lock_path.exists())
+
+        final_restart = self.create_service()
+        final_summary = final_restart.summary()
+        self.assertFalse(final_summary["persist_failed"])
+        self.assertEqual(final_summary["pending_order_count"], 1)
+        self.assertEqual(final_summary["direct_release_order_count"], 0)
+        final_restart.start()
+        selected = final_restart.scan("SO-PENDING-SAVE")
+        self.assertEqual(selected["status"], "pending")
+        self.assertFalse(selected["release_ready"])
+        self.assertIn("SKU 被遮挡", selected["message"])
+
+    def test_safety_lock_write_failure_is_reported_without_unlocking_memory(self):
+        source_path = self.create_excel(
+            "lock-write-failure.xlsx",
+            [["SO-LOCK-WRITE", "SKU-LOCK-WRITE", 1, "锁写失败商品"]],
+        )
+        state_store = FailingSafetyLockStateStore(self.state_path, fail_saves=True)
+        service = ScanCheckService(state_store=state_store)
+
+        summary = service.load_excel(source_path)
+
+        self.assertTrue(summary["persist_failed"])
+        self.assertEqual(summary["direct_release_order_count"], 0)
+        self.assertIn("本机验单状态保存失败", summary["last_persist_error"])
+        self.assertIn("不可放行安全锁写入失败", summary["last_persist_error"])
+        self.assertIn("safety lock unavailable", summary["last_persist_error"])
+
+    def test_safety_lock_clear_failure_does_not_report_persist_success(self):
+        source_path = self.create_excel(
+            "lock-clear-failure.xlsx",
+            [["SO-LOCK-CLEAR", "SKU-LOCK-CLEAR", 1, "锁删失败商品"]],
+        )
+        state_store = FailingSafetyLockClearStateStore(self.state_path)
+        service = ScanCheckService(state_store=state_store)
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-LOCK-CLEAR")
+        state_store.fail_saves = True
+        service.confirm_current_item("SKU-LOCK-CLEAR")
+        state_store.fail_saves = False
+
+        result = service.select_wave(next(iter(service.waves)))
+
+        self.assertEqual(result["status"], "persist_failed")
+        self.assertEqual(result["result"], "block")
+        self.assertFalse(result["release_ready"])
+        self.assertTrue(result["persist_failed"])
+        self.assertEqual(result["summary"]["direct_release_order_count"], 0)
+        self.assertIn("不可放行安全锁清除失败", result["message"])
+        self.assertTrue(self.safety_lock_path.exists())
 
     def test_restart_restores_selected_wave_without_starting_session(self):
         first_path = self.create_excel("selected-first.xlsx", [["SO-1132", "SKU-A", 1, "商品 A"]])

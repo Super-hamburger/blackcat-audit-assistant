@@ -106,6 +106,7 @@ class ScanCheckService:
 
     def __post_init__(self):
         self._restore_state()
+        self._restore_safety_lock()
 
     @property
     def loaded(self):
@@ -241,7 +242,7 @@ class ScanCheckService:
         self.active = False
         self.paused = False
         self._append_log("", "", f"已导入波次：{wave.name}")
-        self._persist()
+        self._persist("新增 Excel 波次")
         return self.summary()
 
     def start(self):
@@ -307,14 +308,14 @@ class ScanCheckService:
         self.current_wave_id = wave_id
         self.current_order = ""
         self._clear_wave_selection()
-        self._persist()
+        self._persist("选择波次")
         return self._state("wave_selected", f"已切换波次：{wave.name}。")
 
     def cancel_wave_selection(self):
         self.current_wave_id = ""
         self.current_order = ""
         self._clear_wave_selection()
-        self._persist()
+        self._persist("取消波次选择")
         return self._state("wave_selection_cancelled", "重复单号：请先选择正确波次。")
 
     def confirm_current_item(self, sku):
@@ -349,7 +350,7 @@ class ScanCheckService:
         )
         self.pending_order_records[self._pending_key(wave.wave_id, self.current_order)] = record
         self._append_log(order["order_number"], "", f"标记待处理：{reason}")
-        self._persist()
+        self._persist(f"标记待处理：{reason}")
         return self._state("pending", f"已标记待处理，不可放行：{reason}。")
 
     def pending_orders(self):
@@ -397,13 +398,19 @@ class ScanCheckService:
         return str(output)
 
     def clear_all_data(self):
+        transition_reason = "本机验单状态清空失败：无法确认清空流程已安全完成。"
+        if not self._set_persist_failure(transition_reason):
+            return self._clear_failure_result()
         try:
             self.state_store.clear()
         except OSError as error:
-            self.last_persist_error = f"本机验单状态清空失败：{error}"
-            result = self._state("error", self.last_persist_error)
-            result["result"] = "block"
-            return result
+            self._set_persist_failure(f"本机验单状态清空失败：{error}")
+            return self._clear_failure_result()
+        try:
+            self.state_store.clear_safety_lock()
+        except (OSError, AttributeError) as error:
+            self._set_persist_failure(f"本机验单不可放行安全锁清除失败：{error}")
+            return self._clear_failure_result()
         self._reset_memory()
         return self.summary()
 
@@ -542,7 +549,7 @@ class ScanCheckService:
             self.passed += 1
         action = "匹配成功" if count_scan else "人工确认成功"
         self._append_log(order["order_number"], item.sku, action)
-        self._persist()
+        self._persist(f"{action}：{item.sku}")
         remaining_count = sum(
             max(order_item.quantity - order_item.scanned, 0)
             for order_item in order["items"].values()
@@ -574,7 +581,7 @@ class ScanCheckService:
         self.current_order = order_key
         self._clear_wave_selection()
         self._append_log(wave.orders[order_key]["order_number"], "", f"选中出库单（{wave.name}）")
-        self._persist()
+        self._persist(f"选择出库单：{wave.orders[order_key]['order_number']}")
         pending_record = self.pending_order_records.get(self._pending_key(wave_id, order_key))
         if pending_record:
             result = self._state(
@@ -621,7 +628,7 @@ class ScanCheckService:
         if count_scan:
             self.total_scans += 1
             self.failed += 1
-            self._persist()
+            self._persist("记录扫码拦截")
         result = self._state("blocked", reason)
         if result.get("persist_failed"):
             return result
@@ -730,16 +737,68 @@ class ScanCheckService:
     def _pending_key(self, wave_id, order_key):
         return f"{wave_id}{STATE_KEY_SEPARATOR}{order_key}"
 
-    def _persist(self):
+    def _persist(self, action="更新验单状态"):
+        had_persist_failure = self.persist_failed
         try:
             self.state_store.save(self._serialize_state())
-            self.last_persist_error = ""
-            self.persist_failed = False
-            return True
         except OSError as error:
-            self.last_persist_error = f"本机验单状态保存失败：{error}"
-            self.persist_failed = True
+            self._set_persist_failure(f"本机验单状态保存失败（{action}）：{error}")
             return False
+        if had_persist_failure:
+            try:
+                self.state_store.clear_safety_lock()
+            except (OSError, AttributeError) as error:
+                self._set_persist_failure(f"本机验单不可放行安全锁清除失败：{error}")
+                return False
+        self.last_persist_error = ""
+        self.persist_failed = False
+        return True
+
+    def _set_persist_failure(self, reason):
+        failure_reason = str(reason).strip().rstrip("。")
+        if "不可放行" not in failure_reason:
+            failure_reason += "，当前状态不可放行"
+        self.last_persist_error = failure_reason + "。"
+        self.persist_failed = True
+        try:
+            self.state_store.save_safety_lock(self.last_persist_error)
+        except (OSError, UnicodeError, ValueError, TypeError, AttributeError) as error:
+            self.last_persist_error = (
+                f"{self.last_persist_error}；不可放行安全锁写入失败：{error}"
+            )
+            return False
+        return True
+
+    def _restore_safety_lock(self):
+        load_lock = getattr(self.state_store, "load_safety_lock", None)
+        if not callable(load_lock):
+            return
+        try:
+            payload = load_lock()
+        except (OSError, UnicodeError, ValueError, TypeError, AttributeError) as error:
+            self.persist_failed = True
+            self.last_persist_error = f"本机验单不可放行安全锁读取失败：{error}"
+            return
+        if not payload:
+            return
+        reason = str(payload.get("reason", "") or "未知保存失败")
+        created_at = str(payload.get("created_at", "") or "未知时间")
+        self.persist_failed = True
+        self.last_persist_error = (
+            "本机验单状态保存失败：检测到跨重启不可放行安全锁。"
+            f"原因：{reason}；创建时间：{created_at}。"
+        )
+
+    def _clear_failure_result(self):
+        result = self._state("error", self.last_persist_error)
+        result.update({
+            "status": "error",
+            "result": "block",
+            "message": self.last_persist_error,
+            "persist_failed": True,
+            "release_ready": False,
+        })
+        return result
 
     def _serialize_state(self):
         return {
