@@ -29,7 +29,7 @@ from core.update_installer import UpdateInstaller
 from core.update_notification import UpdateCheckWorker, UpdateInstallWorker, UpdateNotificationState
 from ui.widgets.silent_dialog import show_info, show_warning
 from ui.widgets.update_dialog import UpdateConfirmDialog, UpdateProgressDialog
-from modules.scan_check.module import ScanCheckService
+from modules.scan_check.module import PENDING_REASONS, ScanCheckService
 
 
 APP_TITLE = "黑猫审单助手"
@@ -958,7 +958,7 @@ class MainWindow(QMainWindow):
         scan_hint.setObjectName("ScanMutedText")
         scan_header.addWidget(scan_hint)
         scan_header.addStretch()
-        import_btn = QPushButton("导入 Excel")
+        import_btn = QPushButton("新增 Excel 波次")
         import_btn.setObjectName("SmallButton")
         import_btn.clicked.connect(self.choose_scan_excel)
         rule_btn = QPushButton("字段规则")
@@ -994,6 +994,16 @@ class MainWindow(QMainWindow):
         self.scan_block_enabled.setChecked(True)
         self.scan_block_enabled.setVisible(False)
 
+        wave_row = QHBoxLayout()
+        wave_row.setSpacing(8)
+        wave_label = QLabel("当前波次")
+        wave_label.setObjectName("ScanMutedText")
+        self.scan_wave_selector = QComboBox()
+        self.scan_wave_selector.currentIndexChanged.connect(self.select_scan_wave)
+        wave_row.addWidget(wave_label)
+        wave_row.addWidget(self.scan_wave_selector, 1)
+        scan_card.layout().addLayout(wave_row)
+
         self.scan_input = QLineEdit()
         self.scan_input.setObjectName("ScanBigInput")
         self.scan_input.setPlaceholderText("▥   请扫描出库单号或 SKU")
@@ -1012,8 +1022,11 @@ class MainWindow(QMainWindow):
         self.scan_pause_button = QPushButton("暂停")
         self.scan_pause_button.clicked.connect(self.pause_scan_session)
         self.scan_pause_button.setEnabled(False)
+        self.scan_clear_button = QPushButton("清空验单数据")
+        self.scan_clear_button.clicked.connect(self.clear_scan_data)
         action_row.addWidget(self.scan_start_button, 2)
         action_row.addWidget(self.scan_pause_button, 1)
+        action_row.addWidget(self.scan_clear_button, 1)
         scan_card.layout().addLayout(action_row)
         left_panel.addWidget(scan_card)
 
@@ -1032,9 +1045,9 @@ class MainWindow(QMainWindow):
         metric_row = QHBoxLayout()
         metric_row.setSpacing(10)
         self.scan_metric_total_card = self.info_card("本机已扫", "0", "当前电脑扫码数")
-        self.scan_metric_pass_card = self.info_card("通过", "0", "匹配成功")
+        self.scan_metric_pass_card = self.info_card("可放行", "0", "已完成且非待处理")
         self.scan_metric_fail_card = self.info_card("异常", "0", "需要处理")
-        self.scan_metric_rate_card = self.info_card("通过率", "--", "本机扫描结果")
+        self.scan_metric_rate_card = self.info_card("扫码通过率", "--", "本机扫描结果")
         metric_row.addWidget(self.scan_metric_total_card)
         metric_row.addWidget(self.scan_metric_pass_card)
         metric_row.addWidget(self.scan_metric_fail_card)
@@ -1103,6 +1116,19 @@ class MainWindow(QMainWindow):
         preview_row.addStretch()
         preview_row.addWidget(preview_box)
         current_card.layout().addLayout(preview_row)
+
+        pending_action_row = QHBoxLayout()
+        pending_action_row.setSpacing(8)
+        pending_label = QLabel("待处理原因")
+        pending_label.setObjectName("ScanMutedText")
+        self.scan_pending_reason = QComboBox()
+        self.scan_pending_reason.addItems(list(PENDING_REASONS))
+        self.scan_pending_button = QPushButton("标记待处理")
+        self.scan_pending_button.clicked.connect(self.mark_scan_order_pending)
+        pending_action_row.addWidget(pending_label)
+        pending_action_row.addWidget(self.scan_pending_reason, 1)
+        pending_action_row.addWidget(self.scan_pending_button)
+        current_card.layout().addLayout(pending_action_row)
         self.set_scan_order_hero_style("ready")
         left_panel.addWidget(current_card)
 
@@ -1114,9 +1140,11 @@ class MainWindow(QMainWindow):
         detail_tip = QLabel("当前单据明细，扫码后逐行更新本机已扫数量。")
         detail_tip.setObjectName("ScanMutedText")
         detail_card.layout().addWidget(detail_tip)
-        self.scan_detail_table = QTableWidget(0, 6)
+        self.scan_detail_table = QTableWidget(0, 7)
         self.scan_detail_table.setObjectName("DataTable")
-        self.scan_detail_table.setHorizontalHeaderLabels(["#", "SKU", "商品名称", "数量", "本机已扫", "状态"])
+        self.scan_detail_table.setHorizontalHeaderLabels(
+            ["#", "SKU", "商品名称", "数量", "已确认", "剩余", "操作"]
+        )
         self.scan_detail_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.scan_detail_table.verticalHeader().setVisible(False)
         self.scan_detail_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -1151,6 +1179,22 @@ class MainWindow(QMainWindow):
         status_card.layout().addWidget(pass_box)
         right_panel.addWidget(status_card)
 
+        pending_card = self.create_card("待处理订单")
+        self.scan_pending_table = QTableWidget(0, 5)
+        self.scan_pending_table.setObjectName("DataTable")
+        self.scan_pending_table.setHorizontalHeaderLabels(
+            ["波次", "出库单号", "原因", "时间", "SKU 进度"]
+        )
+        self.scan_pending_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.scan_pending_table.verticalHeader().setVisible(False)
+        self.scan_pending_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.scan_pending_table.setMinimumHeight(150)
+        pending_card.layout().addWidget(self.scan_pending_table)
+        pending_export_btn = QPushButton("导出待处理订单")
+        pending_export_btn.clicked.connect(self.export_scan_pending_orders)
+        pending_card.layout().addWidget(pending_export_btn)
+        right_panel.addWidget(pending_card)
+
         result_card = self.create_card("最近扫描记录")
         view_all = QLabel("查看全部")
         view_all.setObjectName("ScanLinkText")
@@ -1173,6 +1217,7 @@ class MainWindow(QMainWindow):
         workbench.addLayout(right_panel, 4)
         layout.addLayout(workbench)
         layout.addStretch()
+        self.refresh_scan_workbench()
         return page
 
     def choose_scan_excel(self):
@@ -1189,19 +1234,29 @@ class MainWindow(QMainWindow):
         try:
             summary = self.scan_service.load_excel(path)
             self.scan_excel_path.setText(path)
-            self.scan_status_badge.setText("● Excel 已导入")
-            self.scan_start_button.setEnabled(True)
-            self.scan_pause_button.setEnabled(False)
-            self.scan_pause_button.setText("暂停")
-            self.scan_current_result.setText(f"已导入 {summary['order_count']} 个出库单，{summary['item_count']} 个 SKU")
+            self.refresh_scan_workbench()
+            current_wave = next(
+                (
+                    wave for wave in summary.get("waves", [])
+                    if wave.get("wave_id") == summary.get("current_wave_id")
+                ),
+                {},
+            )
+            imported_order_count = current_wave.get("order_count", 0)
+            imported_item_count = current_wave.get("matchable_count", 0)
+            self.scan_status_badge.setText("● Excel 波次已新增")
+            self.scan_current_result.setText(
+                f"已新增波次：{imported_order_count} 个出库单，{imported_item_count} 个 SKU"
+            )
             self.scan_success_time.setText("导入时间  " + time.strftime("%H:%M:%S"))
             self.set_scan_status_visual("ready", "未开始", "点击开始验单后，先扫描出库单号。")
-            self.update_scan_summary(summary)
-            self.refresh_scan_detail_table([])
-            self.refresh_scan_log_tables()
             self.scan_input.setFocus()
             self.sound_engine.play_import()
-            show_info(self, "导入完成", f"已导入 {summary['order_count']} 个出库单，{summary['item_count']} 个 SKU。")
+            show_info(
+                self,
+                "导入完成",
+                f"已新增 Excel 波次，包含 {imported_order_count} 个出库单，{imported_item_count} 个 SKU。",
+            )
         except Exception as error:
             self.play_error_sound()
             show_warning(self, "导入失败", str(error))
@@ -1236,7 +1291,7 @@ class MainWindow(QMainWindow):
             "当前规则：先扫描出库单号，再扫描 SKU。\n"
             "Excel 自动识别字段：出库单号、SKU、数量、商品名称。\n"
             "匹配方式：去除空格并忽略大小写。\n"
-            "本页面仅统计当前导入批次的本机扫码结果。"
+            "每次导入都会新增波次，不会清除既有波次。"
         )
         if summary.get("loaded"):
             message += (
@@ -1253,6 +1308,8 @@ class MainWindow(QMainWindow):
             return
 
         result = self.scan_service.scan(code)
+        if result.get("status") == "wave_selection_required":
+            result = self.resolve_scan_wave_choice(result)
         self.apply_scan_result(result)
         if result.get("result") == "pass":
             self.play_scan_success_sound()
@@ -1262,9 +1319,55 @@ class MainWindow(QMainWindow):
             self.play_click_sound()
         self.scan_input.setFocus()
 
+    def resolve_scan_wave_choice(self, result):
+        choices = result.get("wave_choices", [])
+        labels = [
+            f"{choice.get('name', '')}（第 {index} 波次）"
+            for index, choice in enumerate(choices, start=1)
+        ]
+        selected_label, accepted = QInputDialog.getItem(
+            self,
+            "选择出库单所属波次",
+            "该出库单号存在于多个波次，请选择正确波次：",
+            labels,
+            0,
+            False,
+        )
+        if not accepted:
+            return self.scan_service.cancel_wave_selection()
+        try:
+            selected_index = labels.index(selected_label)
+        except ValueError:
+            return self.scan_service.cancel_wave_selection()
+        return self.scan_service.select_wave_for_current_order(
+            choices[selected_index].get("wave_id", "")
+        )
+
+    def select_scan_wave(self, index=None):
+        wave_id = self.scan_wave_selector.itemData(self.scan_wave_selector.currentIndex())
+        if not wave_id:
+            return
+        result = self.scan_service.select_wave(wave_id)
+        self.apply_scan_result(result)
+        self.scan_input.setFocus()
+
+    def confirm_scan_item(self, sku):
+        result = self.scan_service.confirm_current_item(sku)
+        self.apply_scan_result(result)
+        self.refresh_scan_pending_table()
+        self.scan_input.setFocus()
+
+    def mark_scan_order_pending(self):
+        reason = self.scan_pending_reason.currentText()
+        result = self.scan_service.mark_current_order_pending(reason)
+        self.apply_scan_result(result)
+        self.refresh_scan_pending_table()
+        self.scan_input.setFocus()
+
     def apply_scan_result(self, result):
         summary = result.get("summary", {})
         self.update_scan_summary(summary)
+        self.refresh_scan_wave_selector(summary)
 
         order_number = result.get("order_number") or summary.get("current_order") or "未选择"
         sku = result.get("sku") or "等待输入"
@@ -1282,15 +1385,23 @@ class MainWindow(QMainWindow):
             self.set_scan_status_visual("block", "已拦截", result.get("message", "扫码异常"))
         elif result.get("status") == "order_selected":
             self.set_scan_status_visual("ready", "放行中", "已选中出库单，请继续扫描 SKU")
+        elif result.get("status") == "pending":
+            self.set_scan_status_visual("paused", "待处理", result.get("message", "订单已标记待处理"))
+        elif result.get("status") == "wave_selected":
+            self.set_scan_status_visual("ready", "未开始", "已切换波次，请扫描出库单号")
 
         self.refresh_scan_detail_table(result.get("items", []))
+        self.refresh_scan_pending_table()
         self.refresh_scan_log_tables()
 
     def update_scan_summary(self, summary):
         if not summary:
             return
         self.set_info_card_value(self.scan_metric_total_card, str(summary.get("total_scans", 0)))
-        self.set_info_card_value(self.scan_metric_pass_card, str(summary.get("passed", 0)))
+        self.set_info_card_value(
+            self.scan_metric_pass_card,
+            str(summary.get("direct_release_order_count", 0)),
+        )
         self.set_info_card_value(self.scan_metric_fail_card, str(summary.get("failed", 0)))
         total_scans = int(summary.get("total_scans", 0) or 0)
         if total_scans:
@@ -1306,16 +1417,99 @@ class MainWindow(QMainWindow):
     def refresh_scan_detail_table(self, items):
         self.scan_detail_table.setRowCount(len(items))
         for row, item in enumerate(items):
+            quantity = int(item.get("quantity", 0) or 0)
+            scanned = int(item.get("scanned", 0) or 0)
+            remaining = int(item.get("remaining", max(quantity - scanned, 0)) or 0)
             values = [
                 str(row + 1),
                 str(item.get("sku", "")),
                 str(item.get("product_name", "") or "--"),
-                str(item.get("quantity", 0)),
-                str(item.get("scanned", 0)),
-                str(item.get("status", "")),
+                str(quantity),
+                str(scanned),
+                str(remaining),
             ]
             for col, value in enumerate(values):
                 self.set_scan_table_item(self.scan_detail_table, row, col, value)
+            action_button = QPushButton("已完成" if remaining == 0 else "确认 1 件")
+            action_button.setEnabled(remaining > 0)
+            if remaining > 0:
+                action_button.clicked.connect(
+                    lambda checked=False, sku=item["sku"]: self.confirm_scan_item(sku)
+                )
+            self.scan_detail_table.setCellWidget(row, 6, action_button)
+
+    def refresh_scan_wave_selector(self, summary=None):
+        summary = summary or self.scan_service.summary()
+        current_wave_id = summary.get("current_wave_id", "")
+        previous_state = self.scan_wave_selector.blockSignals(True)
+        self.scan_wave_selector.clear()
+        self.scan_wave_selector.addItem("请选择波次", "")
+        selected_index = 0
+        for index, wave in enumerate(summary.get("waves", []), start=1):
+            label = (
+                f"{wave.get('name', '')}（{wave.get('completed_order_count', 0)}/"
+                f"{wave.get('order_count', 0)}，{wave.get('pending_order_count', 0)}）"
+            )
+            self.scan_wave_selector.addItem(label, wave.get("wave_id", ""))
+            if wave.get("wave_id") == current_wave_id:
+                selected_index = index
+        self.scan_wave_selector.setCurrentIndex(selected_index)
+        self.scan_wave_selector.blockSignals(previous_state)
+
+    def refresh_scan_pending_table(self):
+        records = self.scan_service.pending_orders()
+        self.scan_pending_table.setRowCount(len(records))
+        for row, record in enumerate(records):
+            values = [
+                record.get("wave_name", ""),
+                record.get("order_number", ""),
+                record.get("reason", ""),
+                record.get("marked_at", ""),
+                record.get("sku_progress", ""),
+            ]
+            for col, value in enumerate(values):
+                self.set_scan_table_item(self.scan_pending_table, row, col, value)
+
+    def refresh_scan_workbench(self):
+        summary = self.scan_service.summary()
+        first_refresh = not getattr(self, "_scan_workbench_initialized", False)
+        self._scan_workbench_initialized = True
+        self.refresh_scan_wave_selector(summary)
+        self.update_scan_summary(summary)
+        self.refresh_scan_pending_table()
+        self.refresh_scan_log_tables()
+
+        items = []
+        for item in self.scan_service.current_items():
+            if isinstance(item, dict):
+                item_data = dict(item)
+            else:
+                item_data = item.to_dict()
+                item_data["status"] = item.status
+            items.append(item_data)
+        self.refresh_scan_detail_table(items)
+
+        loaded = bool(summary.get("loaded"))
+        active = bool(summary.get("active"))
+        paused = bool(summary.get("paused"))
+        self.scan_start_button.setEnabled(loaded and not active)
+        self.scan_pause_button.setEnabled(loaded and active)
+        self.scan_pause_button.setText("继续" if paused else "暂停")
+        self.scan_clear_button.setEnabled(loaded)
+        if active:
+            self.scan_status_badge.setText("● 已暂停" if paused else "● 验单中")
+        elif loaded:
+            self.scan_status_badge.setText(
+                "● 已恢复验单数据" if first_refresh else "● Excel 波次已新增"
+            )
+        else:
+            self.scan_status_badge.setText("● 等待导入 Excel")
+
+        current_order = summary.get("current_order") or "未选择"
+        self.scan_current_order.setText(current_order)
+        if not items:
+            self.scan_current_sku.setText("等待输入")
+            self.scan_product_name.setText("商品名称：--")
 
     def refresh_scan_log_tables(self):
         summary = self.scan_service.summary()
@@ -1333,6 +1527,62 @@ class MainWindow(QMainWindow):
                 table_item = self.set_scan_table_item(self.scan_log_table, row, col, value)
                 if "成功" in value or "选中" in value:
                     table_item.setForeground(QColor("#059669"))
+
+    def export_scan_pending_orders(self):
+        default_path = Path.home() / "Desktop" / f"扫码验单待处理_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出待处理订单",
+            str(default_path),
+            "Excel 文件 (*.xlsx)",
+        )
+        if not path:
+            return
+        try:
+            output = self.scan_service.export_pending_orders(path)
+            show_info(self, "导出完成", f"待处理订单已导出：\n{output}")
+        except Exception as error:
+            self.play_error_sound()
+            show_warning(self, "导出失败", f"待处理订单导出失败：{error}")
+
+    def clear_scan_data(self):
+        summary = self.scan_service.summary()
+        message = (
+            f"当前共有 {summary.get('wave_count', 0)} 个波次、"
+            f"{summary.get('total_scans', 0)} 条扫码记录、"
+            f"{summary.get('pending_order_count', 0)} 个待处理订单。\n\n"
+            "清空后将删除软件保存的波次、确认进度、扫码记录和待处理标记。\n"
+            "此操作不会删除电脑上的原始 Excel 文件，是否继续？"
+        )
+        answer = QMessageBox.question(
+            self,
+            "二次确认：清空验单数据",
+            message,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            self.scan_input.setFocus()
+            return
+
+        result = self.scan_service.clear_all_data()
+        if result.get("result") == "block" or result.get("status") == "error":
+            self.apply_scan_result(result)
+            self.play_error_sound()
+            show_warning(self, "清空失败", result.get("message", "验单数据清空失败。"))
+            self.scan_input.setFocus()
+            return
+
+        self.scan_excel_path.clear()
+        self.refresh_scan_workbench()
+        self.scan_current_order.setText("未选择")
+        self.scan_current_sku.setText("等待输入")
+        self.scan_product_name.setText("商品名称：--")
+        self.scan_current_result.setText("验单数据已清空")
+        self.scan_success_time.setText("扫描时间  --")
+        self.set_scan_status_visual("ready", "未开始", "请先新增 Excel 波次。")
+        self.scan_input.clear()
+        self.scan_input.setFocus()
 
     def set_scan_table_item(self, table, row, col, value):
         item = QTableWidgetItem(str(value))

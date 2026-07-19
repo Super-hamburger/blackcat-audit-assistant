@@ -291,6 +291,23 @@ class ScanCheckService:
             return result
         return self._select_order(wave_id, self._selection_order_key)
 
+    def select_wave(self, wave_id):
+        wave = self.waves.get(wave_id)
+        if not wave:
+            result = self._state("error", "所选波次不存在。")
+            result["result"] = "block"
+            return result
+        self.current_wave_id = wave_id
+        self.current_order = ""
+        self._clear_wave_selection()
+        return self._state("wave_selected", f"已切换波次：{wave.name}。")
+
+    def cancel_wave_selection(self):
+        self.current_wave_id = ""
+        self.current_order = ""
+        self._clear_wave_selection()
+        return self._state("wave_selection_cancelled", "重复单号：请先选择正确波次。")
+
     def confirm_current_item(self, sku):
         return self._confirm_item(normalize_code(sku), str(sku or "").strip(), count_scan=False)
 
@@ -581,12 +598,22 @@ class ScanCheckService:
         }
 
     def _wave_summary(self, wave):
+        pending_order_count = 0
+        completed_order_count = 0
+        for order_key, order in wave.orders.items():
+            if self._pending_key(wave.wave_id, order_key) in self.pending_order_records:
+                pending_order_count += 1
+                continue
+            if all(item.scanned >= item.quantity for item in order["items"].values()):
+                completed_order_count += 1
         return {
             "wave_id": wave.wave_id,
             "name": wave.name,
             "source_path": wave.source_path,
             "imported_at": wave.imported_at,
             "order_count": len(wave.orders),
+            "completed_order_count": completed_order_count,
+            "pending_order_count": pending_order_count,
             "matched_count": len(wave.matched_row_indexes),
             "matchable_count": len(wave.eligible_rows),
         }

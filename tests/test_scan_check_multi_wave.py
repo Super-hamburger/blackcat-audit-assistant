@@ -220,6 +220,47 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertEqual(after["failed"], before["failed"])
         self.assertEqual(after["pass_rate"], before["pass_rate"])
 
+    def test_select_wave_clears_current_order(self):
+        source_path = self.create_excel("select-wave.xlsx", [["SO-1000", "SKU-W", 1, "商品 W"]])
+        service = self.create_service()
+        summary = service.load_excel(source_path, wave_name="选择波次")
+        wave_id = summary["waves"][0]["wave_id"]
+        service.start()
+        service.scan("SO-1000")
+
+        result = service.select_wave(wave_id)
+
+        self.assertEqual(result["status"], "wave_selected")
+        self.assertEqual(result["summary"]["current_wave_id"], wave_id)
+        self.assertEqual(result["summary"]["current_order"], "")
+
+    def test_select_unknown_wave_is_blocked(self):
+        service = self.create_service()
+
+        result = service.select_wave("missing-wave")
+
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["result"], "block")
+
+    def test_wave_summary_counts_completed_and_pending_orders(self):
+        source_path = self.create_excel("wave-summary.xlsx", [
+            ["SO-1100", "SKU-C", 1, "商品 C"],
+            ["SO-1200", "SKU-P", 1, "商品 P"],
+            ["SO-1300", "SKU-U", 1, "商品 U"],
+        ])
+        service = self.create_service()
+        summary = service.load_excel(source_path, wave_name="汇总波次")
+        service.start()
+        service.scan("SO-1100")
+        service.confirm_current_item("SKU-C")
+        service.scan("SO-1200")
+        service.mark_current_order_pending("改发宅急便")
+
+        wave_summary = service.summary()["waves"][0]
+
+        self.assertEqual(wave_summary["completed_order_count"], 1)
+        self.assertEqual(wave_summary["pending_order_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
