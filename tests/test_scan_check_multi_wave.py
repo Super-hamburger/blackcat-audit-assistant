@@ -25,6 +25,17 @@ class FailingClearStateStore(ScanCheckStateStore):
         raise OSError("state file locked")
 
 
+class ToggleFailingSaveStateStore(ScanCheckStateStore):
+    def __init__(self, path):
+        super().__init__(path)
+        self.fail_saves = False
+
+    def save(self, payload):
+        if self.fail_saves:
+            raise OSError("state file locked")
+        super().save(payload)
+
+
 class ScanCheckMultiWaveTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -429,6 +440,153 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
                     0,
                 )
                 self.assertIn("恢复失败", attempt["summary"]["last_persist_error"])
+
+    def test_cross_order_confirmed_and_pending_indexes_fail_closed(self):
+        source_path = self.create_excel("cross-order-indexes.xlsx", [
+            ["SO-A", "SKU-SAME", 1, "商品 A"],
+            ["SO-B", "SKU-SAME", 1, "商品 B"],
+        ])
+        service = self.create_service()
+        summary = service.load_excel(source_path, wave_name="跨订单索引波次")
+        wave_id = summary["waves"][0]["wave_id"]
+        service.start()
+        service.scan("SO-A")
+        service.confirm_current_item("SKU-SAME")
+
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        wave = payload["waves"][0]
+        wave["matched_row_indexes"] = [1]
+        wave["pending_row_indexes_by_key"]["SO-B\u001fSKU-SAME"] = [0]
+        damaged_state = json.dumps(payload, ensure_ascii=False)
+        self.state_path.write_text(damaged_state, encoding="utf-8")
+
+        restored = self.create_service()
+        restored_summary = restored.summary()
+
+        self.assertFalse(restored_summary["loaded"])
+        self.assertEqual(restored_summary["wave_count"], 0)
+        self.assertEqual(restored_summary["direct_release_order_count"], 0)
+        self.assertIn("恢复失败", restored_summary["last_persist_error"])
+        self.assertIn("数据结构不可信", restored_summary["last_persist_error"])
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), damaged_state)
+        self.assertTrue(source_path.exists())
+
+        for attempt in (
+            restored.start(),
+            restored.scan("SO-A"),
+            restored.select_wave(wave_id),
+        ):
+            with self.subTest(status=attempt["status"]):
+                self.assertNotEqual(attempt.get("result"), "pass")
+                self.assertFalse(attempt.get("release_ready", False))
+                self.assertEqual(attempt["summary"]["direct_release_order_count"], 0)
+
+    def test_same_order_cross_sku_confirmed_and_pending_indexes_fail_closed(self):
+        source_path = self.create_excel("cross-sku-indexes.xlsx", [
+            ["SO-SAME", "SKU-A", 1, "商品 A"],
+            ["SO-SAME", "SKU-B", 1, "商品 B"],
+        ])
+        service = self.create_service()
+        summary = service.load_excel(source_path, wave_name="跨 SKU 索引波次")
+        wave_id = summary["waves"][0]["wave_id"]
+        service.start()
+        service.scan("SO-SAME")
+        service.confirm_current_item("SKU-A")
+
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        wave = payload["waves"][0]
+        wave["matched_row_indexes"] = [1]
+        wave["pending_row_indexes_by_key"]["SO-SAME\u001fSKU-B"] = [0]
+        damaged_state = json.dumps(payload, ensure_ascii=False)
+        self.state_path.write_text(damaged_state, encoding="utf-8")
+
+        restored = self.create_service()
+        restored_summary = restored.summary()
+
+        self.assertFalse(restored_summary["loaded"])
+        self.assertEqual(restored_summary["wave_count"], 0)
+        self.assertEqual(restored_summary["direct_release_order_count"], 0)
+        self.assertIn("恢复失败", restored_summary["last_persist_error"])
+        self.assertIn("数据结构不可信", restored_summary["last_persist_error"])
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), damaged_state)
+        self.assertTrue(source_path.exists())
+
+        for attempt in (
+            restored.start(),
+            restored.scan("SO-SAME"),
+            restored.select_wave(wave_id),
+        ):
+            with self.subTest(status=attempt["status"]):
+                self.assertNotEqual(attempt.get("result"), "pass")
+                self.assertFalse(attempt.get("release_ready", False))
+                self.assertEqual(attempt["summary"]["direct_release_order_count"], 0)
+
+    def test_state_changing_actions_report_persist_failure_and_never_release(self):
+        actions = ("confirm", "mark_pending", "select_wave", "select_order")
+        for index, action in enumerate(actions):
+            with self.subTest(action=action):
+                source_path = self.create_excel(
+                    f"persist-action-{index}.xlsx",
+                    [[f"SO-{index}", f"SKU-{index}", 1, f"商品 {index}"]],
+                )
+                state_store = ToggleFailingSaveStateStore(
+                    self.root / "runtime" / f"persist-action-{index}.json"
+                )
+                service = ScanCheckService(state_store=state_store)
+                summary = service.load_excel(source_path, wave_name=f"保存失败波次 {index}")
+                wave_id = summary["waves"][0]["wave_id"]
+                service.start()
+                if action != "select_order":
+                    service.scan(f"SO-{index}")
+                state_store.fail_saves = True
+
+                if action == "confirm":
+                    result = service.confirm_current_item(f"SKU-{index}")
+                elif action == "mark_pending":
+                    result = service.mark_current_order_pending("SKU 被遮挡")
+                elif action == "select_wave":
+                    result = service.select_wave(wave_id)
+                else:
+                    result = service.scan(f"SO-{index}")
+
+                self.assertEqual(result["status"], "persist_failed")
+                self.assertEqual(result["result"], "block")
+                self.assertFalse(result["release_ready"])
+                self.assertTrue(result["persist_failed"])
+                self.assertIn("本机验单状态保存失败", result["message"])
+                self.assertTrue(result["summary"]["persist_failed"])
+                self.assertEqual(result["summary"]["direct_release_order_count"], 0)
+
+    def test_successful_persist_after_failure_restores_release_eligibility(self):
+        source_path = self.create_excel(
+            "persist-recovery.xlsx",
+            [["SO-RECOVER", "SKU-RECOVER", 1, "恢复商品"]],
+        )
+        state_store = ToggleFailingSaveStateStore(self.state_path)
+        service = ScanCheckService(state_store=state_store)
+        summary = service.load_excel(source_path, wave_name="持久化恢复波次")
+        wave_id = summary["waves"][0]["wave_id"]
+        service.start()
+        service.scan("SO-RECOVER")
+        state_store.fail_saves = True
+
+        failed = service.confirm_current_item("SKU-RECOVER")
+
+        self.assertTrue(failed["persist_failed"])
+        self.assertFalse(failed["release_ready"])
+        self.assertEqual(failed["summary"]["direct_release_order_count"], 0)
+
+        state_store.fail_saves = False
+        recovered = service.select_wave(wave_id)
+
+        self.assertEqual(recovered["status"], "wave_selected")
+        self.assertFalse(recovered["persist_failed"])
+        self.assertEqual(recovered["summary"]["last_persist_error"], "")
+        self.assertEqual(recovered["summary"]["direct_release_order_count"], 1)
+
+        restarted = ScanCheckService(state_store=ScanCheckStateStore(self.state_path))
+        self.assertEqual(restarted.summary()["direct_release_order_count"], 1)
+        self.assertFalse(restarted.summary()["persist_failed"])
 
     def test_restart_restores_selected_wave_without_starting_session(self):
         first_path = self.create_excel("selected-first.xlsx", [["SO-1132", "SKU-A", 1, "商品 A"]])

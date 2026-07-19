@@ -1397,7 +1397,13 @@ class MainWindow(QMainWindow):
 
         status = result.get("status")
         restore_error = str(summary.get("last_persist_error", "") or "")
-        if "恢复失败" in restore_error:
+        persist_failed = bool(result.get("persist_failed") or summary.get("persist_failed"))
+        if persist_failed:
+            persist_error = restore_error or "本机验单状态保存失败，当前操作不可放行。"
+            self.scan_status_badge.setText("● 本机验单状态保存失败")
+            self.scan_current_result.setText(persist_error)
+            self.set_scan_status_visual("persistent_block", "保存失败", persist_error)
+        elif "恢复失败" in restore_error:
             self.scan_status_badge.setText("● 验单状态恢复失败")
             self.scan_current_result.setText(restore_error)
             self.set_scan_status_visual("persistent_block", "恢复失败", restore_error)
@@ -1536,6 +1542,7 @@ class MainWindow(QMainWindow):
         paused = bool(summary.get("paused"))
         restore_error = str(summary.get("last_persist_error", "") or "")
         restore_failed = "恢复失败" in restore_error
+        persist_failed = bool(summary.get("persist_failed"))
         self.refresh_scan_detail_table(
             items,
             confirmation_enabled=active and not paused,
@@ -1544,7 +1551,9 @@ class MainWindow(QMainWindow):
         self.scan_pause_button.setEnabled(loaded and active)
         self.scan_pause_button.setText("继续" if paused else "暂停")
         self.scan_clear_button.setEnabled(loaded)
-        if first_refresh and restore_failed:
+        if persist_failed:
+            self.scan_status_badge.setText("● 本机验单状态保存失败")
+        elif first_refresh and restore_failed:
             self.scan_status_badge.setText("● 验单状态恢复失败")
         elif active:
             self.scan_status_badge.setText("● 已暂停" if paused else "● 验单中")
@@ -1554,8 +1563,16 @@ class MainWindow(QMainWindow):
             )
         else:
             self.scan_status_badge.setText("● 等待导入 Excel")
-        if first_refresh:
-            if restore_failed:
+        if first_refresh or persist_failed:
+            if persist_failed:
+                persist_error = restore_error or "本机验单状态保存失败，当前操作不可放行。"
+                self.scan_current_result.setText(persist_error)
+                self.set_scan_status_visual(
+                    "persistent_block",
+                    "保存失败",
+                    persist_error,
+                )
+            elif restore_failed:
                 self.scan_current_result.setText(restore_error)
                 self.set_scan_status_visual(
                     "persistent_block",
@@ -1746,7 +1763,12 @@ class MainWindow(QMainWindow):
         pending_reason = str(summary.get("current_order_pending_reason", "") or "")
         restore_error = str(summary.get("last_persist_error", "") or "")
 
-        if "恢复失败" in restore_error:
+        if summary.get("persist_failed"):
+            persist_error = restore_error or "本机验单状态保存失败，当前操作不可放行。"
+            self.scan_status_badge.setText("● 本机验单状态保存失败")
+            result_text = persist_error
+            visual = ("persistent_block", "保存失败", persist_error)
+        elif "恢复失败" in restore_error:
             self.scan_status_badge.setText("● 验单状态恢复失败")
             result_text = restore_error
             visual = ("persistent_block", "恢复失败", restore_error)

@@ -94,6 +94,7 @@ class ScanCheckService:
     recent_logs: list = field(default_factory=list)
     pending_order_records: dict = field(default_factory=dict)
     last_persist_error: str = ""
+    persist_failed: bool = False
     started_at: float = 0.0
     _selection_order_key: str = ""
     _selection_wave_ids: list = field(default_factory=list)
@@ -472,6 +473,7 @@ class ScanCheckService:
             "current_order_pending_reason": current_order_pending_reason,
             "recent_logs": self.recent_logs[:50],
             "last_persist_error": self.last_persist_error,
+            "persist_failed": self.persist_failed,
         }
 
     def unmatched_source_rows(self):
@@ -556,6 +558,8 @@ class ScanCheckService:
             status = "matched"
             message = f"{action}，可以放行。"
         result = self._state(status, message, sku_key=sku_key)
+        if result.get("persist_failed"):
+            return result
         result["result"] = "pass"
         result["release_ready"] = not is_pending and remaining_count == 0
         return result
@@ -600,9 +604,17 @@ class ScanCheckService:
             "time": time.strftime("%H:%M:%S"),
             "summary": self.summary(),
             "items": [item.to_dict() | {"status": item.status} for item in self.current_items()],
+            "persist_failed": self.persist_failed,
         }
         if wave_choices is not None:
             result["wave_choices"] = wave_choices
+        if self.persist_failed:
+            result.update({
+                "result": "block",
+                "status": "persist_failed",
+                "message": self.last_persist_error,
+                "release_ready": False,
+            })
         return result
 
     def _fail(self, order_number, sku, reason, count_scan=True, product_name=""):
@@ -611,6 +623,8 @@ class ScanCheckService:
             self.failed += 1
             self._persist()
         result = self._state("blocked", reason)
+        if result.get("persist_failed"):
+            return result
         result["result"] = "block"
         result["order_number"] = order_number or result.get("order_number", "")
         result["sku"] = sku
@@ -697,6 +711,8 @@ class ScanCheckService:
         return f"{sum(item.scanned for item in items)}/{sum(item.quantity for item in items)}"
 
     def _direct_release_order_count(self):
+        if self.persist_failed:
+            return 0
         count = 0
         for wave in self.waves.values():
             for order_key, order in wave.orders.items():
@@ -713,8 +729,12 @@ class ScanCheckService:
         try:
             self.state_store.save(self._serialize_state())
             self.last_persist_error = ""
+            self.persist_failed = False
+            return True
         except OSError as error:
             self.last_persist_error = f"本机验单状态保存失败：{error}"
+            self.persist_failed = True
+            return False
 
     def _serialize_state(self):
         return {
@@ -928,6 +948,32 @@ class ScanCheckService:
             }
 
         eligible_rows = [list(row) for row in eligible_row_payloads]
+        source_headers = data.get("source_headers", [])
+        if not isinstance(source_headers, list):
+            raise ValueError("源数据表头结构错误")
+        source_columns = self._detect_columns(source_headers)
+        if source_columns["order"] is None or source_columns["sku"] is None:
+            raise ValueError("源数据表头缺少订单号或 SKU")
+
+        source_indexes_by_key = {}
+        expected_item_keys = {
+            (order_key, sku_key)
+            for order_key, order in orders.items()
+            for sku_key in order["items"]
+        }
+        for index, row in enumerate(eligible_rows):
+            source_key = (
+                normalize_code(display_value(self._cell(row, source_columns["order"]))),
+                normalize_code(display_value(self._cell(row, source_columns["sku"]))),
+            )
+            if source_key not in expected_item_keys:
+                raise ValueError("源数据行的订单或 SKU 归属无效")
+            source_indexes_by_key.setdefault(source_key, []).append(index)
+
+        for order_key, order in orders.items():
+            for sku_key, item in order["items"].items():
+                if len(source_indexes_by_key.get((order_key, sku_key), [])) != item.quantity:
+                    raise ValueError("订单 SKU 数量与源数据归属不一致")
         total_quantity = sum(
             item.quantity
             for order in orders.values()
@@ -988,6 +1034,8 @@ class ScanCheckService:
                         and 0 <= index < len(eligible_rows)
                         and index not in used_indexes
                     ):
+                        if index not in source_indexes_by_key[(order_key, sku_key)]:
+                            raise ValueError("待确认索引的订单或 SKU 归属不一致")
                         valid_indexes.append(index)
                         used_indexes.add(index)
                     else:
@@ -1000,16 +1048,23 @@ class ScanCheckService:
                     repaired = True
                 if len(valid_indexes) != remaining:
                     raise ValueError("确认数量与待确认索引不一致")
+                expected_matched_indexes = (
+                    set(source_indexes_by_key[(order_key, sku_key)]) - set(valid_indexes)
+                )
+                actual_matched_indexes = set(matched_indexes) & set(
+                    source_indexes_by_key[(order_key, sku_key)]
+                )
+                if (
+                    actual_matched_indexes != expected_matched_indexes
+                    or len(actual_matched_indexes) != item.scanned
+                ):
+                    raise ValueError("已匹配索引的订单或 SKU 归属不一致")
                 pending_indexes[(order_key, sku_key)] = deque(valid_indexes)
         if set(raw_pending_indexes) != expected_encoded_keys:
             repaired = True
         if len(used_indexes) != len(eligible_rows):
             raise ValueError("匹配索引未完整覆盖源数据")
 
-        source_headers = data.get("source_headers", [])
-        if not isinstance(source_headers, list):
-            source_headers = []
-            repaired = True
         return ScanWave(
             wave_id=wave_id,
             name=name,
@@ -1071,6 +1126,7 @@ class ScanCheckService:
         self.failed = 0
         self.recent_logs = []
         self.last_persist_error = ""
+        self.persist_failed = False
         self.started_at = 0.0
         self._clear_wave_selection()
 
