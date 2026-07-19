@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -25,6 +26,35 @@ class ScanInputCompatibilityTest(unittest.TestCase):
 
     def tearDown(self):
         self.input_widget.close()
+
+    @patch("ui.main_window.activate_keyboard_layout")
+    @patch("ui.main_window.activate_english_keyboard_layout")
+    @patch("ui.main_window.current_keyboard_layout", return_value=0x04110411)
+    def test_focus_out_restores_layout_captured_before_scanner_focus(
+        self, current_layout, activate_english, activate_layout,
+    ):
+        self.input_widget.clearFocus()
+        self.application.processEvents()
+        self.input_widget.setFocus()
+        self.application.processEvents()
+        self.input_widget.clearFocus()
+        self.application.processEvents()
+
+        current_layout.assert_called_once_with()
+        activate_english.assert_called_once_with()
+        activate_layout.assert_called_once_with(0x04110411)
+
+    @patch("ui.main_window.activate_keyboard_layout")
+    @patch("ui.main_window.current_keyboard_layout", return_value=0)
+    def test_focus_out_does_not_restore_unknown_layout(self, current_layout, activate_layout):
+        self.input_widget.clearFocus()
+        self.application.processEvents()
+        self.input_widget.setFocus()
+        self.application.processEvents()
+        self.input_widget.clearFocus()
+        self.application.processEvents()
+
+        activate_layout.assert_not_called()
 
     def test_tab_submits_input_without_moving_focus(self):
         self.input_widget.setFocus()

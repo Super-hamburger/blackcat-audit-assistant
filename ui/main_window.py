@@ -54,6 +54,27 @@ def activate_english_keyboard_layout():
         return False
 
 
+def current_keyboard_layout():
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        return int(ctypes.WinDLL("user32", use_last_error=True).GetKeyboardLayout(0) or 0)
+    except (AttributeError, OSError):
+        return 0
+
+
+def activate_keyboard_layout(layout):
+    if sys.platform != "win32" or not layout:
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        return bool(user32.ActivateKeyboardLayout(layout, 0))
+    except (AttributeError, OSError):
+        return False
+
+
 def file_paste_success_message(result):
     output_paths = result.get("output_paths", [])
     names = "\n".join(f"- {Path(path).name}" for path in output_paths)
@@ -149,6 +170,7 @@ class ScanInputController(QObject):
         self.input_widget = input_widget
         self.submit_callback = submit_callback
         self.input_widget.setInputMethodHints(Qt.ImhLatinOnly | Qt.ImhPreferLowercase)
+        self.previous_keyboard_layout = 0
         self.first_input_at = None
         self.last_input_at = None
         self.auto_submit_timer = QTimer(self)
@@ -160,7 +182,12 @@ class ScanInputController(QObject):
 
     def eventFilter(self, watched, event):
         if watched is self.input_widget and event.type() == QEvent.FocusIn:
+            self.previous_keyboard_layout = current_keyboard_layout()
             activate_english_keyboard_layout()
+        if watched is self.input_widget and event.type() == QEvent.FocusOut:
+            if self.previous_keyboard_layout:
+                activate_keyboard_layout(self.previous_keyboard_layout)
+                self.previous_keyboard_layout = 0
         if (
             watched is self.input_widget
             and event.type() == QEvent.KeyPress
