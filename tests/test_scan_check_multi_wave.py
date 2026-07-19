@@ -1,0 +1,156 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from openpyxl import Workbook, load_workbook
+
+from modules.scan_check.module import ScanCheckService
+from modules.scan_check.state_store import ScanCheckStateStore
+
+
+class FailingSaveStateStore:
+    def load(self):
+        return {}
+
+    def save(self, payload):
+        raise OSError("disk unavailable")
+
+    def clear(self):
+        raise OSError("disk unavailable")
+
+
+class ScanCheckMultiWaveTest(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.state_path = self.root / "runtime" / "scan_check_state.json"
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def create_excel(self, name, rows, headers=None):
+        path = self.root / name
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(headers or ["出库单号", "SKU", "数量", "商品名称"])
+        for row in rows:
+            sheet.append(row)
+        workbook.save(path)
+        workbook.close()
+        return path
+
+    def create_service(self):
+        return ScanCheckService(state_store=ScanCheckStateStore(self.state_path))
+
+    def test_duplicate_order_number_requires_wave_selection(self):
+        first_path = self.create_excel("first.xlsx", [["SO-100", "SKU-A", 1, "商品 A"]])
+        second_path = self.create_excel("second.xlsx", [["SO-100", "SKU-B", 1, "商品 B"]])
+        service = self.create_service()
+        first_summary = service.load_excel(first_path, wave_name="第一波")
+        second_summary = service.load_excel(second_path, wave_name="第二波")
+        second_wave_id = second_summary["waves"][-1]["wave_id"]
+
+        service.start()
+        selection = service.scan("SO-100")
+
+        self.assertEqual(selection["status"], "wave_selection_required")
+        self.assertEqual(
+            [(choice["wave_id"], choice["name"]) for choice in selection["wave_choices"]],
+            [(first_summary["waves"][0]["wave_id"], "第一波"), (second_wave_id, "第二波")],
+        )
+
+        selected = service.select_wave_for_current_order(second_wave_id)
+
+        self.assertEqual(selected["status"], "order_selected")
+        self.assertEqual(selected["summary"]["current_wave_id"], second_wave_id)
+        self.assertEqual([item["sku"] for item in selected["items"]], ["SKU-B"])
+
+    def test_manual_confirmation_then_pending_excludes_direct_release(self):
+        source_path = self.create_excel("manual.xlsx", [["SO-200", "SKU-M", 1, "商品 M"]])
+        service = self.create_service()
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-200")
+
+        confirmed = service.confirm_current_item("SKU-M")
+        pending = service.mark_current_order_pending("SKU 被遮挡")
+
+        self.assertEqual(confirmed["status"], "matched")
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(service.pending_orders()[0]["reason"], "SKU 被遮挡")
+        self.assertEqual(service.pending_orders()[0]["sku_progress"], "1/1")
+        self.assertEqual(service.summary()["direct_release_order_count"], 0)
+        self.assertEqual(service.summary()["pending_order_count"], 1)
+
+    def test_state_restores_confirmations_and_clear_preserves_source_excel(self):
+        source_path = self.create_excel("restore.xlsx", [["SO-300", "SKU-R", 1, "商品 R"]])
+        service = self.create_service()
+        service.load_excel(source_path, wave_name="恢复波次")
+        service.start()
+        service.scan("SO-300")
+        service.scan("SKU-R")
+        self.assertTrue(self.state_path.exists())
+
+        restored = self.create_service()
+
+        restored_summary = restored.summary()
+        self.assertEqual(restored_summary["wave_count"], 1)
+        self.assertEqual(restored_summary["matched_count"], 1)
+        self.assertFalse(restored_summary["active"])
+        self.assertFalse(restored_summary["paused"])
+        self.assertEqual(restored_summary["current_order"], "")
+
+        cleared = restored.clear_all_data()
+
+        self.assertEqual(cleared["wave_count"], 0)
+        self.assertFalse(self.state_path.exists())
+        self.assertTrue(source_path.exists())
+
+    def test_failed_import_keeps_existing_waves(self):
+        valid_path = self.create_excel("valid.xlsx", [["SO-400", "SKU-V", 1, "商品 V"]])
+        invalid_path = self.create_excel(
+            "invalid.xlsx",
+            [["SO-500", "SKU-X"]],
+            headers=["无效列一", "无效列二"],
+        )
+        service = self.create_service()
+        loaded = service.load_excel(valid_path, wave_name="有效波次")
+        existing_wave_id = loaded["waves"][0]["wave_id"]
+
+        with self.assertRaises(ValueError):
+            service.load_excel(invalid_path, wave_name="失败波次")
+
+        summary = service.summary()
+        self.assertEqual(summary["wave_count"], 1)
+        self.assertEqual(summary["waves"][0]["wave_id"], existing_wave_id)
+
+    def test_export_pending_orders_has_required_columns(self):
+        source_path = self.create_excel("pending.xlsx", [["SO-600", "SKU-P", 1, "商品 P"]])
+        output_path = self.root / "pending.csv"
+        service = self.create_service()
+        service.load_excel(source_path, wave_name="待处理波次")
+        service.start()
+        service.scan("SO-600")
+        service.mark_current_order_pending("无 SKU")
+
+        output = service.export_pending_orders(output_path)
+
+        self.assertEqual(Path(output).suffix, ".xlsx")
+        workbook = load_workbook(output, read_only=True, data_only=True)
+        rows = list(workbook.active.iter_rows(values_only=True))
+        workbook.close()
+        self.assertEqual(rows[0], ("波次", "出库单号", "原因", "标记时间", "SKU 进度"))
+        self.assertEqual(rows[1][0:3], ("待处理波次", "SO-600", "无 SKU"))
+
+    def test_persist_error_keeps_imported_wave_in_memory(self):
+        source_path = self.create_excel("persist-error.xlsx", [["SO-700", "SKU-E", 1, "商品 E"]])
+        service = ScanCheckService(state_store=FailingSaveStateStore())
+
+        summary = service.load_excel(source_path)
+
+        self.assertEqual(summary["wave_count"], 1)
+        self.assertIn("disk unavailable", summary["last_persist_error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
