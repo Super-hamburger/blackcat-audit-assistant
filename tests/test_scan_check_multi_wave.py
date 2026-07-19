@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,6 +70,37 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertEqual(selected["status"], "order_selected")
         self.assertEqual(selected["summary"]["current_wave_id"], second_wave_id)
         self.assertEqual([item["sku"] for item in selected["items"]], ["SKU-B"])
+
+    def test_same_file_imported_twice_has_unique_default_wave_names_and_choices(self):
+        source_path = self.create_excel("same.xlsx", [["SO-101", "SKU-A", 1, "商品 A"]])
+        service = self.create_service()
+
+        service.load_excel(source_path)
+        service.load_excel(source_path)
+
+        waves = service.summary()["waves"]
+        self.assertEqual(len(waves), 2)
+        self.assertNotEqual(waves[0]["name"], waves[1]["name"])
+        for wave in waves:
+            self.assertIn("same.xlsx", wave["name"])
+            self.assertIn(wave["imported_at"], wave["name"])
+
+        service.start()
+        selection = service.scan("SO-101")
+
+        self.assertEqual(selection["status"], "wave_selection_required")
+        self.assertEqual(
+            [choice["name"] for choice in selection["wave_choices"]],
+            [wave["name"] for wave in waves],
+        )
+        self.assertEqual(
+            [choice["wave_number"] for choice in selection["wave_choices"]],
+            [1, 2],
+        )
+        self.assertEqual(
+            [choice["order_count"] for choice in selection["wave_choices"]],
+            [1, 1],
+        )
 
     def test_manual_confirmation_then_pending_excludes_direct_release(self):
         source_path = self.create_excel("manual.xlsx", [["SO-200", "SKU-M", 1, "商品 M"]])
@@ -260,6 +292,99 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
 
         self.assertEqual(wave_summary["completed_order_count"], 1)
         self.assertEqual(wave_summary["pending_order_count"], 1)
+        self.assertEqual(wave_summary["incomplete_order_count"], 1)
+        self.assertEqual(
+            wave_summary["completed_order_count"]
+            + wave_summary["pending_order_count"]
+            + wave_summary["incomplete_order_count"],
+            wave_summary["order_count"],
+        )
+
+    def test_restore_normalizes_indexes_confirmations_and_scan_statistics(self):
+        source_path = self.create_excel("damaged-counts.xlsx", [["SO-1110", "SKU-A", 1, "商品 A"]])
+        service = self.create_service()
+        service.load_excel(source_path)
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        wave = payload["waves"][0]
+        wave["matched_row_indexes"] = [-1, 0, 3, "bad"]
+        wave["orders"]["SO-1110"]["items"]["SKU-A"]["scanned"] = 9
+        wave["pending_row_indexes_by_key"]["SO-1110\u001fSKU-A"] = [-1, 0, 3, "bad"]
+        payload.update({"total_scans": 1, "passed": 9, "failed": 4})
+        self.state_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+        restored = self.create_service()
+        summary = restored.summary()
+
+        self.assertEqual(summary["wave_count"], 1)
+        self.assertEqual(summary["matched_count"], 1)
+        self.assertEqual(summary["matchable_count"], 1)
+        self.assertEqual(summary["progress_percent"], 100)
+        self.assertEqual(summary["unmatched_row_count"], 0)
+        self.assertEqual(summary["passed"], 1)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["pass_rate"], 100)
+        self.assertEqual(restored.waves[next(iter(restored.waves))].orders["SO-1110"]["items"]["SKU-A"].scanned, 1)
+        self.assertIn("已安全修正", summary["last_persist_error"])
+
+    def test_restore_with_empty_orders_falls_back_to_empty_state_with_chinese_error(self):
+        source_path = self.create_excel("empty-orders.xlsx", [["SO-1120", "SKU-A", 1, "商品 A"]])
+        service = self.create_service()
+        service.load_excel(source_path)
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        payload["waves"][0]["orders"] = {}
+        self.state_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+        restored = self.create_service()
+        summary = restored.summary()
+
+        self.assertFalse(summary["loaded"])
+        self.assertEqual(summary["wave_count"], 0)
+        self.assertIn("恢复失败", summary["last_persist_error"])
+
+    def test_restore_with_wrong_container_types_does_not_crash(self):
+        cases = [
+            {"schema_version": 1, "waves": "不是列表"},
+            {"schema_version": 1, "waves": [{}], "pending_orders": {}},
+        ]
+        for index, payload in enumerate(cases):
+            with self.subTest(index=index):
+                self.state_path.parent.mkdir(parents=True, exist_ok=True)
+                self.state_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+                restored = self.create_service()
+                summary = restored.summary()
+
+                self.assertFalse(summary["loaded"])
+                self.assertEqual(summary["wave_count"], 0)
+                self.assertIn("恢复失败", summary["last_persist_error"])
+
+    def test_malformed_json_state_is_ignored_with_visible_chinese_error(self):
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text("{损坏", encoding="utf-8")
+
+        restored = self.create_service()
+
+        self.assertFalse(restored.loaded)
+        self.assertIn("恢复失败", restored.summary()["last_persist_error"])
+
+    def test_pending_order_stays_blocked_after_restart_and_reselection(self):
+        source_path = self.create_excel("pending-restart.xlsx", [["SO-1130", "SKU-A", 1, "商品 A"]])
+        service = self.create_service()
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-1130")
+        service.mark_current_order_pending("SKU 被遮挡")
+
+        restored = self.create_service()
+        restored.start()
+        selected = restored.scan("SO-1130")
+
+        self.assertEqual(selected["status"], "pending")
+        self.assertFalse(selected["release_ready"])
+        self.assertIn("待处理", selected["message"])
+        self.assertIn("SKU 被遮挡", selected["message"])
+        self.assertEqual(selected["summary"]["current_order_status"], "pending")
+        self.assertEqual(selected["summary"]["current_order_pending_reason"], "SKU 被遮挡")
 
     def test_partial_confirmation_reports_remaining_items_without_release(self):
         source_path = self.create_excel("partial.xlsx", [

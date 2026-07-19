@@ -77,6 +77,13 @@ class ScanFeedbackTest(unittest.TestCase):
 
     def status_window(self):
         window = MainWindow.__new__(MainWindow)
+        window.scan_service = SimpleNamespace(summary=lambda: {
+            "loaded": False,
+            "active": False,
+            "paused": False,
+            "current_order": "",
+            "current_order_status": "none",
+        })
         window.scan_gate_status = QLabel()
         window.scan_gate_sub = QLabel()
         window.scan_gate_frame = QFrame()
@@ -151,6 +158,20 @@ class ScanFeedbackTest(unittest.TestCase):
 
         self.assertEqual(window.scan_percent_label.text(), "已匹配 3 / 8（38%）")
 
+    def test_scan_summary_clamps_corrupted_percentages_and_counts(self):
+        window = self.progress_window()
+        values = {}
+        window.set_info_card_value = lambda card, value: values.__setitem__(card, value)
+
+        MainWindow.update_scan_summary(window, {
+            "total_scans": 1, "passed": 5, "failed": 3, "pass_rate": 500,
+            "matched_count": 8, "matchable_count": 2, "progress_percent": 400,
+        })
+
+        self.assertEqual(window.scan_progress_bar.value(), 100)
+        self.assertEqual(window.scan_percent_label.text(), "已匹配 2 / 2（100%）")
+        self.assertEqual(values[window.scan_metric_rate_card], "100.0%")
+
     def test_scan_order_hero_changes_color_for_blocked_state(self):
         window = self.status_window()
 
@@ -192,6 +213,13 @@ class ScanFeedbackTest(unittest.TestCase):
         window = MainWindow.__new__(MainWindow)
         window._scan_status_visual_token = 7
         window.scan_current_result = FakeText("SKU 不属于当前出库单")
+        window.scan_service = SimpleNamespace(summary=lambda: {
+            "loaded": True,
+            "active": True,
+            "paused": False,
+            "current_order": "",
+            "current_order_status": "none",
+        })
         visual_updates = []
         window.set_scan_status_visual = lambda state, title, subtitle: visual_updates.append(
             (state, title, subtitle)
@@ -202,7 +230,7 @@ class ScanFeedbackTest(unittest.TestCase):
         self.assertEqual(window.scan_current_result.value, "等待扫码")
         self.assertEqual(
             visual_updates,
-            [("ready", "待确认", "请继续扫描出库单号或 SKU")],
+            [("ready", "等待扫描", "请扫描出库单号。")],
         )
 
         window._scan_status_visual_token = 8
@@ -212,8 +240,66 @@ class ScanFeedbackTest(unittest.TestCase):
         self.assertEqual(window.scan_current_result.value, "新的扫码结果")
         self.assertEqual(
             visual_updates,
-            [("ready", "待确认", "请继续扫描出库单号或 SKU")],
+            [("ready", "等待扫描", "请扫描出库单号。")],
         )
+
+    def reset_visual(self, summary):
+        window = MainWindow.__new__(MainWindow)
+        window._scan_status_visual_token = 1
+        window.scan_current_result = FakeText("短暂反馈")
+        window.scan_service = SimpleNamespace(summary=lambda: dict(summary))
+        visual_updates = []
+        window.set_scan_status_visual = lambda state, title, subtitle: visual_updates.append(
+            (state, title, subtitle)
+        )
+
+        MainWindow._reset_scan_status_visual_if_current(window, 1)
+
+        return window.scan_current_result.value, visual_updates[-1]
+
+    def test_feedback_reset_stays_paused_and_forbids_confirmation(self):
+        result_text, visual = self.reset_visual({
+            "loaded": True, "active": True, "paused": True,
+            "current_order": "SO-1", "current_order_status": "incomplete",
+        })
+
+        self.assertEqual(result_text, "已暂停")
+        self.assertEqual(visual[0:2], ("paused", "已暂停"))
+        self.assertIn("不可继续确认", visual[2])
+
+    def test_feedback_reset_shows_not_started_when_session_is_inactive(self):
+        result_text, visual = self.reset_visual({
+            "loaded": True, "active": False, "paused": False,
+            "current_order": "", "current_order_status": "none",
+        })
+
+        self.assertEqual(result_text, "未开始")
+        self.assertEqual(visual, ("ready", "未开始", "请点击开始验单。"))
+
+    def test_feedback_reset_keeps_pending_order_blocked_with_reason(self):
+        result_text, visual = self.reset_visual({
+            "loaded": True, "active": True, "paused": False,
+            "current_order": "SO-2", "current_order_status": "pending",
+            "current_order_pending_reason": "SKU 被遮挡",
+        })
+
+        self.assertEqual(result_text, "待处理：SKU 被遮挡")
+        self.assertEqual(visual[0:2], ("paused", "待处理"))
+        self.assertIn("不可放行", visual[2])
+        self.assertIn("SKU 被遮挡", visual[2])
+
+    def test_feedback_reset_only_shows_pending_confirmation_for_incomplete_order(self):
+        _, incomplete_visual = self.reset_visual({
+            "loaded": True, "active": True, "paused": False,
+            "current_order": "SO-3", "current_order_status": "incomplete",
+        })
+        _, completed_visual = self.reset_visual({
+            "loaded": True, "active": True, "paused": False,
+            "current_order": "SO-4", "current_order_status": "release_ready",
+        })
+
+        self.assertEqual(incomplete_visual[0:2], ("ready", "待确认"))
+        self.assertEqual(completed_visual[0:2], ("pass", "可放行"))
 
     def test_scan_input_prefers_lowercase_latin_input(self):
         input_widget = QLineEdit()

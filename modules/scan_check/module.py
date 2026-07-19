@@ -213,11 +213,17 @@ class ScanCheckService:
         if not orders:
             raise ValueError("Excel 中没有可用的出库单号和 SKU 数据。")
 
-        imported_at = datetime.now().astimezone().isoformat(timespec="seconds")
-        wave_id = f"{imported_at}-{uuid4().hex[:8]}"
+        imported_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        wave_token = uuid4().hex[:8]
+        wave_id = f"{imported_at}-{wave_token}"
+        default_wave_name = f"{source.name} · {imported_at} · {wave_token}"
         wave = ScanWave(
             wave_id=wave_id,
-            name=str(wave_name).strip() if wave_name is not None and str(wave_name).strip() else source.name,
+            name=(
+                str(wave_name).strip()
+                if wave_name is not None and str(wave_name).strip()
+                else default_wave_name
+            ),
             source_path=str(source),
             imported_at=imported_at,
             orders=orders,
@@ -413,7 +419,8 @@ class ScanCheckService:
     def progress_percent(self):
         total = sum(len(wave.eligible_rows) for wave in self.waves.values())
         matched = sum(len(wave.matched_row_indexes) for wave in self.waves.values())
-        return int(round(matched * 100 / total)) if total else 0
+        percent = int(round(matched * 100 / total)) if total else 0
+        return max(0, min(percent, 100))
 
     def summary(self):
         order_count = sum(len(wave.orders) for wave in self.waves.values())
@@ -424,10 +431,16 @@ class ScanCheckService:
             for order in wave.orders.values()
             for item in order["items"].values()
         )
-        matched_count = sum(len(wave.matched_row_indexes) for wave in self.waves.values())
+        raw_matched_count = sum(len(wave.matched_row_indexes) for wave in self.waves.values())
         matchable_count = sum(len(wave.eligible_rows) for wave in self.waves.values())
-        pass_rate = (self.passed / self.total_scans * 100) if self.total_scans else 0
+        matched_count = max(0, min(raw_matched_count, matchable_count))
+        total_scans = max(int(self.total_scans), 0)
+        passed = max(0, min(int(self.passed), total_scans))
+        failed = max(0, min(int(self.failed), total_scans - passed))
+        pass_rate = (passed / total_scans * 100) if total_scans else 0
+        pass_rate = max(0.0, min(pass_rate, 100.0))
         current_wave = self._current_wave()
+        current_order_status, current_order_pending_reason = self._current_order_status()
         return {
             "loaded": self.loaded,
             "active": self.active,
@@ -442,10 +455,10 @@ class ScanCheckService:
             "current_wave_name": current_wave.name if current_wave else "",
             "current_order": self.current_order_number(),
             "current_order_key": self.current_order,
-            "total_scans": self.total_scans,
-            "local_scan_count": self.total_scans,
-            "passed": self.passed,
-            "failed": self.failed,
+            "total_scans": total_scans,
+            "local_scan_count": total_scans,
+            "passed": passed,
+            "failed": failed,
             "pass_rate": pass_rate,
             "matched_count": matched_count,
             "matchable_count": matchable_count,
@@ -453,6 +466,8 @@ class ScanCheckService:
             "unmatched_row_count": matchable_count - matched_count,
             "direct_release_order_count": self._direct_release_order_count(),
             "pending_order_count": len(self.pending_order_records),
+            "current_order_status": current_order_status,
+            "current_order_pending_reason": current_order_pending_reason,
             "recent_logs": self.recent_logs[:50],
             "last_persist_error": self.last_persist_error,
         }
@@ -553,6 +568,14 @@ class ScanCheckService:
         self.current_order = order_key
         self._clear_wave_selection()
         self._append_log(wave.orders[order_key]["order_number"], "", f"选中出库单（{wave.name}）")
+        pending_record = self.pending_order_records.get(self._pending_key(wave_id, order_key))
+        if pending_record:
+            result = self._state(
+                "pending",
+                f"该出库单已标记待处理，不可放行：{pending_record.reason}。",
+            )
+            result["release_ready"] = False
+            return result
         return self._state("order_selected", "已选中出库单。")
 
     def _state(self, status, message, sku_key=None, wave_choices=None):
@@ -612,10 +635,14 @@ class ScanCheckService:
         self._selection_wave_ids = []
 
     def _wave_choice(self, wave, order_key):
+        wave_number = list(self.waves).index(wave.wave_id) + 1
         return {
             "wave_id": wave.wave_id,
             "name": wave.name,
             "source_path": wave.source_path,
+            "imported_at": wave.imported_at,
+            "wave_number": wave_number,
+            "order_count": len(wave.orders),
             "order_number": wave.orders[order_key]["order_number"],
         }
 
@@ -628,6 +655,11 @@ class ScanCheckService:
                 continue
             if all(item.scanned >= item.quantity for item in order["items"].values()):
                 completed_order_count += 1
+        incomplete_order_count = max(
+            len(wave.orders) - completed_order_count - pending_order_count,
+            0,
+        )
+        matched_count = max(0, min(len(wave.matched_row_indexes), len(wave.eligible_rows)))
         return {
             "wave_id": wave.wave_id,
             "name": wave.name,
@@ -636,9 +668,24 @@ class ScanCheckService:
             "order_count": len(wave.orders),
             "completed_order_count": completed_order_count,
             "pending_order_count": pending_order_count,
-            "matched_count": len(wave.matched_row_indexes),
+            "incomplete_order_count": incomplete_order_count,
+            "matched_count": matched_count,
             "matchable_count": len(wave.eligible_rows),
         }
+
+    def _current_order_status(self):
+        wave = self._current_wave()
+        if not wave or not self.current_order or self.current_order not in wave.orders:
+            return "none", ""
+        pending_record = self.pending_order_records.get(
+            self._pending_key(wave.wave_id, self.current_order)
+        )
+        if pending_record:
+            return "pending", pending_record.reason
+        order = wave.orders[self.current_order]
+        if all(item.scanned >= item.quantity for item in order["items"].values()):
+            return "release_ready", ""
+        return "incomplete", ""
 
     def _order_progress(self, order):
         if not order:
@@ -703,28 +750,72 @@ class ScanCheckService:
 
     def _restore_state(self):
         payload = self.state_store.load()
-        if not payload or payload.get("schema_version") != STATE_SCHEMA_VERSION:
+        if not payload:
+            state_path = getattr(self.state_store, "path", None)
+            try:
+                state_exists = bool(state_path and Path(state_path).exists())
+            except (OSError, TypeError, ValueError):
+                state_exists = False
+            if state_exists:
+                self.last_persist_error = "本机验单状态恢复失败：状态文件损坏，已安全回退到空态。"
+            return
+        if payload.get("schema_version") != STATE_SCHEMA_VERSION:
+            self.last_persist_error = "本机验单状态恢复失败：状态版本不受支持，已安全回退到空态。"
             return
         try:
+            wave_payloads = payload.get("waves", [])
+            pending_payloads = payload.get("pending_orders", [])
+            if not isinstance(wave_payloads, list) or not isinstance(pending_payloads, list):
+                raise ValueError("波次或待处理数据结构错误")
+
+            restored_with_repairs = False
             restored_waves = {}
-            for wave_data in payload.get("waves", []):
-                wave = self._restore_wave(wave_data)
+            for wave_data in wave_payloads:
+                wave, repaired = self._restore_wave(wave_data)
+                if wave.wave_id in restored_waves:
+                    raise ValueError("波次编号重复")
                 restored_waves[wave.wave_id] = wave
+                restored_with_repairs = restored_with_repairs or repaired
             restored_pending = {}
-            for record_data in payload.get("pending_orders", []):
-                record = PendingOrder(**record_data)
-                if record.wave_id in restored_waves:
-                    restored_pending[self._pending_key(record.wave_id, record.order_key)] = record
-            restored_total_scans = int(payload.get("total_scans", 0) or 0)
-            restored_passed = int(payload.get("passed", 0) or 0)
-            restored_failed = int(payload.get("failed", 0) or 0)
-        except (KeyError, TypeError, ValueError):
+            for record_data in pending_payloads:
+                record = self._restore_pending_order(record_data, restored_waves)
+                if record is None:
+                    restored_with_repairs = True
+                    continue
+                restored_pending[self._pending_key(record.wave_id, record.order_key)] = record
+
+            restored_total_scans, repaired = self._restore_nonnegative_int(
+                payload.get("total_scans", 0)
+            )
+            restored_with_repairs = restored_with_repairs or repaired
+            restored_passed, repaired = self._restore_nonnegative_int(payload.get("passed", 0))
+            restored_with_repairs = restored_with_repairs or repaired
+            restored_failed, repaired = self._restore_nonnegative_int(payload.get("failed", 0))
+            restored_with_repairs = restored_with_repairs or repaired
+            bounded_passed = min(restored_passed, restored_total_scans)
+            bounded_failed = min(
+                restored_failed,
+                max(restored_total_scans - bounded_passed, 0),
+            )
+            restored_with_repairs = restored_with_repairs or (
+                bounded_passed != restored_passed or bounded_failed != restored_failed
+            )
+            restored_passed = bounded_passed
+            restored_failed = bounded_failed
+        except (KeyError, TypeError, ValueError, AttributeError):
+            self._reset_memory()
+            self.last_persist_error = "本机验单状态恢复失败：数据结构不可信，已安全回退到空态。"
             return
 
         self.waves = restored_waves
         self.pending_order_records = restored_pending
         logs = payload.get("recent_logs", [])
-        self.recent_logs = list(logs[:100]) if isinstance(logs, list) else []
+        if isinstance(logs, list):
+            self.recent_logs = [log for log in logs[:100] if isinstance(log, dict)]
+            restored_with_repairs = restored_with_repairs or len(self.recent_logs) != len(logs[:100])
+        else:
+            self.recent_logs = []
+            restored_with_repairs = True
         self.current_wave_id = ""
         self.current_order = ""
         self.active = False
@@ -733,33 +824,224 @@ class ScanCheckService:
         self.total_scans = restored_total_scans
         self.passed = restored_passed
         self.failed = restored_failed
+        if restored_with_repairs:
+            self.last_persist_error = "本机验单状态存在异常字段，已安全修正后恢复。"
 
     def _restore_wave(self, data):
+        if not isinstance(data, dict):
+            raise ValueError("波次数据不是对象")
+        wave_id = data.get("wave_id")
+        name = data.get("name")
+        source_path = data.get("source_path")
+        imported_at = data.get("imported_at")
+        if not all(isinstance(value, str) and value for value in (wave_id, name, source_path, imported_at)):
+            raise ValueError("波次基础字段错误")
+
+        order_payloads = data.get("orders")
+        eligible_row_payloads = data.get("eligible_rows", [])
+        if not isinstance(order_payloads, dict) or not order_payloads:
+            raise ValueError("波次没有有效订单")
+        if not isinstance(eligible_row_payloads, list) or not eligible_row_payloads:
+            raise ValueError("波次没有有效源数据")
+        if not all(isinstance(row, list) for row in eligible_row_payloads):
+            raise ValueError("源数据行结构错误")
+
+        repaired = False
         orders = {}
-        for order_key, order_data in data["orders"].items():
+        for order_key, order_data in order_payloads.items():
+            if not isinstance(order_key, str) or not order_key or not isinstance(order_data, dict):
+                raise ValueError("订单结构错误")
+            order_number = order_data.get("order_number")
+            item_payloads = order_data.get("items")
+            if (
+                not isinstance(order_number, str)
+                or normalize_code(order_number) != order_key
+                or not isinstance(item_payloads, dict)
+                or not item_payloads
+            ):
+                raise ValueError("订单明细结构错误")
+            restored_items = {}
+            for sku_key, item_data in item_payloads.items():
+                if not isinstance(sku_key, str) or not sku_key or not isinstance(item_data, dict):
+                    raise ValueError("SKU 明细结构错误")
+                item_order_number = item_data.get("order_number")
+                sku = item_data.get("sku")
+                quantity = item_data.get("quantity")
+                if (
+                    not isinstance(item_order_number, str)
+                    or normalize_code(item_order_number) != order_key
+                    or not isinstance(sku, str)
+                    or normalize_code(sku) != sku_key
+                    or isinstance(quantity, bool)
+                    or not isinstance(quantity, int)
+                    or quantity <= 0
+                ):
+                    raise ValueError("SKU 明细字段错误")
+                scanned, scanned_repaired = self._restore_nonnegative_int(item_data.get("scanned", 0))
+                bounded_scanned = min(scanned, quantity)
+                repaired = repaired or scanned_repaired or bounded_scanned != scanned
+                row_number, row_number_repaired = self._restore_nonnegative_int(
+                    item_data.get("row_number", 0)
+                )
+                repaired = repaired or row_number_repaired
+                product_name = item_data.get("product_name", "")
+                if not isinstance(product_name, str):
+                    product_name = str(product_name or "")
+                    repaired = True
+                restored_items[sku_key] = ScanItem(
+                    order_number=item_order_number,
+                    sku=sku,
+                    product_name=product_name,
+                    quantity=quantity,
+                    scanned=bounded_scanned,
+                    row_number=row_number,
+                )
+            row_numbers = order_data.get("row_numbers", [])
+            if not isinstance(row_numbers, list):
+                row_numbers = []
+                repaired = True
+            valid_row_numbers = [
+                value for value in row_numbers
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            ]
+            repaired = repaired or len(valid_row_numbers) != len(row_numbers)
             orders[order_key] = {
-                "order_number": order_data["order_number"],
-                "row_numbers": list(order_data.get("row_numbers", [])),
-                "items": {
-                    sku_key: ScanItem(**item_data)
-                    for sku_key, item_data in order_data["items"].items()
-                },
+                "order_number": order_number,
+                "row_numbers": valid_row_numbers,
+                "items": restored_items,
             }
-        pending_indexes = {}
-        for encoded_key, indexes in data.get("pending_row_indexes_by_key", {}).items():
-            order_key, sku_key = encoded_key.split(STATE_KEY_SEPARATOR, 1)
-            pending_indexes[(order_key, sku_key)] = deque(indexes)
-        return ScanWave(
-            wave_id=data["wave_id"],
-            name=data["name"],
-            source_path=data["source_path"],
-            imported_at=data["imported_at"],
-            orders=orders,
-            source_headers=list(data.get("source_headers", [])),
-            eligible_rows=[list(row) for row in data.get("eligible_rows", [])],
-            pending_row_indexes_by_key=pending_indexes,
-            matched_row_indexes=set(data.get("matched_row_indexes", [])),
+
+        eligible_rows = [list(row) for row in eligible_row_payloads]
+        total_quantity = sum(
+            item.quantity
+            for order in orders.values()
+            for item in order["items"].values()
         )
+        if total_quantity != len(eligible_rows):
+            raise ValueError("订单数量与源数据不一致")
+
+        raw_matched_indexes = data.get("matched_row_indexes", [])
+        if not isinstance(raw_matched_indexes, list):
+            raise ValueError("已匹配索引结构错误")
+        matched_indexes = []
+        for index in raw_matched_indexes:
+            if (
+                isinstance(index, int)
+                and not isinstance(index, bool)
+                and 0 <= index < len(eligible_rows)
+                and index not in matched_indexes
+            ):
+                matched_indexes.append(index)
+            else:
+                repaired = True
+        confirmed_quantity = sum(
+            item.scanned
+            for order in orders.values()
+            for item in order["items"].values()
+        )
+        if len(matched_indexes) > confirmed_quantity:
+            matched_indexes = matched_indexes[:confirmed_quantity]
+            repaired = True
+        elif len(matched_indexes) < confirmed_quantity:
+            confirmations_left = len(matched_indexes)
+            for order in orders.values():
+                for item in order["items"].values():
+                    normalized_scanned = min(item.scanned, confirmations_left)
+                    repaired = repaired or normalized_scanned != item.scanned
+                    item.scanned = normalized_scanned
+                    confirmations_left -= normalized_scanned
+
+        raw_pending_indexes = data.get("pending_row_indexes_by_key", {})
+        if not isinstance(raw_pending_indexes, dict):
+            raise ValueError("待确认索引结构错误")
+        pending_indexes = {}
+        used_indexes = set(matched_indexes)
+        expected_encoded_keys = set()
+        for order_key, order in orders.items():
+            for sku_key, item in order["items"].items():
+                encoded_key = f"{order_key}{STATE_KEY_SEPARATOR}{sku_key}"
+                expected_encoded_keys.add(encoded_key)
+                indexes = raw_pending_indexes.get(encoded_key, [])
+                if not isinstance(indexes, list):
+                    raise ValueError("待确认索引列表结构错误")
+                valid_indexes = []
+                for index in indexes:
+                    if (
+                        isinstance(index, int)
+                        and not isinstance(index, bool)
+                        and 0 <= index < len(eligible_rows)
+                        and index not in used_indexes
+                    ):
+                        valid_indexes.append(index)
+                        used_indexes.add(index)
+                    else:
+                        repaired = True
+                remaining = item.quantity - item.scanned
+                if len(valid_indexes) > remaining:
+                    for index in valid_indexes[remaining:]:
+                        used_indexes.remove(index)
+                    valid_indexes = valid_indexes[:remaining]
+                    repaired = True
+                if len(valid_indexes) != remaining:
+                    raise ValueError("确认数量与待确认索引不一致")
+                pending_indexes[(order_key, sku_key)] = deque(valid_indexes)
+        if set(raw_pending_indexes) != expected_encoded_keys:
+            repaired = True
+        if len(used_indexes) != len(eligible_rows):
+            raise ValueError("匹配索引未完整覆盖源数据")
+
+        source_headers = data.get("source_headers", [])
+        if not isinstance(source_headers, list):
+            source_headers = []
+            repaired = True
+        return ScanWave(
+            wave_id=wave_id,
+            name=name,
+            source_path=source_path,
+            imported_at=imported_at,
+            orders=orders,
+            source_headers=list(source_headers),
+            eligible_rows=eligible_rows,
+            pending_row_indexes_by_key=pending_indexes,
+            matched_row_indexes=set(matched_indexes),
+        ), repaired
+
+    def _restore_pending_order(self, data, restored_waves):
+        if not isinstance(data, dict):
+            return None
+        wave_id = data.get("wave_id")
+        order_key = data.get("order_key")
+        reason = data.get("reason")
+        marked_at = data.get("marked_at")
+        wave = restored_waves.get(wave_id) if isinstance(wave_id, str) else None
+        if (
+            not wave
+            or not isinstance(order_key, str)
+            or order_key not in wave.orders
+            or reason not in PENDING_REASONS
+            or not isinstance(marked_at, str)
+            or not marked_at
+        ):
+            return None
+        order = wave.orders[order_key]
+        return PendingOrder(
+            wave_id=wave_id,
+            wave_name=wave.name,
+            order_key=order_key,
+            order_number=order["order_number"],
+            reason=reason,
+            marked_at=marked_at,
+        )
+
+    def _restore_nonnegative_int(self, value):
+        if isinstance(value, bool):
+            return 0, True
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0, True
+        bounded = max(number, 0)
+        return bounded, bounded != value
 
     def _reset_memory(self):
         self.waves = {}

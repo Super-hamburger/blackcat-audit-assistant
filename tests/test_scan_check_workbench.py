@@ -1,9 +1,14 @@
+import tempfile
 import unittest
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import patch
 
+from openpyxl import Workbook
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from modules.scan_check.module import ScanCheckService
+from modules.scan_check.state_store import ScanCheckStateStore
 from ui.main_window import MainWindow
 
 
@@ -32,6 +37,8 @@ class FakeScanService:
             "progress_percent": 0,
             "direct_release_order_count": 0,
             "pending_order_count": 0,
+            "current_order_status": "none",
+            "current_order_pending_reason": "",
             "recent_logs": [],
         }
 
@@ -120,6 +127,9 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
 
     def make_window(self, summary=None):
         service = FakeScanService(summary)
+        return self.make_window_with_service(service)
+
+    def make_window_with_service(self, service):
         with (
             patch("ui.main_window.ScanCheckService", return_value=service),
             patch.object(MainWindow, "setup_tray_icon"),
@@ -131,6 +141,17 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
         self.addCleanup(window.close)
         window.scan_service = service
         return window
+
+    def create_excel(self, root, name, rows):
+        path = Path(root) / name
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["出库单号", "SKU", "数量", "商品名称"])
+        for row in rows:
+            sheet.append(row)
+        workbook.save(path)
+        workbook.close()
+        return path
 
     def test_detail_table_creates_confirmation_button_for_pending_sku(self):
         window = self.make_window()
@@ -149,12 +170,17 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
         window = self.make_window()
         result = {
             "status": "wave_selection_required", "order_number": "E-1020115",
-            "wave_choices": [{"wave_id": "morning", "name": "morning"}],
+            "wave_choices": [{
+                "wave_id": "morning", "name": "same.xlsx · 2026-07-20T10:00:00+08:00 · ab12cd34",
+                "wave_number": 2, "order_count": 3,
+            }],
         }
-        with patch("ui.main_window.QInputDialog.getItem", return_value=("morning（第 1 波次）", True)):
+        expected_label = "same.xlsx · 2026-07-20T10:00:00+08:00 · ab12cd34（第 2 波次，3 个订单）"
+        with patch("ui.main_window.QInputDialog.getItem", return_value=(expected_label, True)) as chooser:
             window.resolve_scan_wave_choice(result)
 
         self.assertEqual(window.scan_service.selected_wave_ids, ["morning"])
+        self.assertEqual(chooser.call_args.args[3], [expected_label])
 
     def test_clear_data_requires_confirmation(self):
         window = self.make_window()
@@ -204,6 +230,34 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
         window.scan_wave_selector.setCurrentIndex(1)
 
         self.assertEqual(window.scan_service.selector_wave_ids, ["morning"])
+
+    def test_wave_selector_shows_total_release_pending_and_incomplete_counts(self):
+        summary = {
+            "loaded": True, "active": False, "paused": False,
+            "waves": [{
+                "wave_id": "morning", "name": "早班", "order_count": 5,
+                "completed_order_count": 2, "pending_order_count": 1,
+                "incomplete_order_count": 2,
+            }],
+            "wave_count": 1, "current_wave_id": "morning", "current_order": "",
+            "order_count": 5, "item_count": 5, "total_scans": 0, "failed": 0,
+            "pass_rate": 0, "matched_count": 0, "matchable_count": 5,
+            "progress_percent": 0, "direct_release_order_count": 2,
+            "pending_order_count": 1, "recent_logs": [],
+        }
+        window = self.make_window(summary)
+
+        self.assertEqual(
+            window.scan_wave_selector.itemText(1),
+            "早班（总订单 5｜可放行 2｜待处理 1｜待确认 2）",
+        )
+
+    def test_exception_metric_is_named_scan_block_count(self):
+        window = self.make_window()
+        labels = [label.text() for label in window.scan_metric_fail_card.findChildren(type(window.scan_gate_status))]
+
+        self.assertIn("扫码拦截", labels)
+        self.assertIn("失败扫码次数", labels)
 
     def test_wave_selector_placeholder_cancels_current_wave_selection(self):
         summary = {
@@ -261,7 +315,7 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
     def test_initial_scan_gate_does_not_show_release_state(self):
         window = self.make_window()
 
-        self.assertEqual(window.scan_gate_status.text(), "待确认")
+        self.assertEqual(window.scan_gate_status.text(), "未开始")
         self.assertNotIn("放行", window.scan_gate_status.text())
 
     def test_order_selection_does_not_show_release_state(self):
@@ -283,6 +337,21 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             visual_updates[-1],
             ("ready", "待确认", "已选中出库单，请继续扫描 SKU"),
         )
+
+    def test_wave_selection_required_immediately_shows_non_release_visual(self):
+        window = self.make_window()
+
+        window.apply_scan_result({
+            "status": "wave_selection_required",
+            "result": "neutral",
+            "message": "该出库单号存在于多个波次，请选择波次。",
+            "summary": window.scan_service.summary(),
+            "items": [],
+        })
+
+        self.assertEqual(window.scan_gate_icon.text(), "!")
+        self.assertEqual(window.scan_gate_status.text(), "不可放行")
+        self.assertIn("选择", window.scan_gate_sub.text())
 
     def test_confirmation_button_is_disabled_while_paused_and_enabled_after_resume(self):
         window = self.make_window()
@@ -340,6 +409,72 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
         self.assertTrue(window.scan_start_button.isEnabled())
         self.assertFalse(window.scan_pause_button.isEnabled())
         self.assertNotIn("验单中", window.scan_status_badge.text())
+
+    def test_pass_then_duplicate_cancel_immediately_clears_green_release_visual(self):
+        with tempfile.TemporaryDirectory() as root:
+            first_path = self.create_excel(root, "first.xlsx", [
+                ["SO-PASS", "SKU-P", 1, "商品 P"],
+                ["SO-DUP", "SKU-A", 1, "商品 A"],
+            ])
+            second_path = self.create_excel(root, "second.xlsx", [
+                ["SO-DUP", "SKU-B", 1, "商品 B"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(first_path)
+            service.load_excel(second_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.play_scan_success_sound = lambda: None
+            window.play_scan_error_sound = lambda: None
+            window.play_click_sound = lambda: None
+            window.apply_scan_result(service.scan("SO-PASS"))
+            window.apply_scan_result(service.confirm_current_item("SKU-P"))
+            self.assertEqual(window.scan_gate_icon.text(), "✓")
+
+            visual_during_chooser = {}
+
+            def cancel_after_inspection(*args):
+                visual_during_chooser["icon"] = window.scan_gate_icon.text()
+                visual_during_chooser["status"] = window.scan_gate_status.text()
+                return "", False
+
+            window.scan_input.setText("SO-DUP")
+            with patch("ui.main_window.QInputDialog.getItem", side_effect=cancel_after_inspection):
+                window.handle_scan_input()
+
+            self.assertEqual(visual_during_chooser, {"icon": "!", "status": "不可放行"})
+            self.assertEqual(window.scan_gate_icon.text(), "!")
+            self.assertEqual(window.scan_gate_status.text(), "不可放行")
+            self.assertIn("重复单号", window.scan_gate_sub.text())
+
+    def test_pending_order_remains_non_release_after_wave_switch_and_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "pending.xlsx", [
+                ["SO-PENDING", "SKU-A", 1, "商品 A"],
+            ])
+            state_path = Path(root) / "scan-state.json"
+            service = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            summary = service.load_excel(source_path)
+            wave_id = summary["waves"][0]["wave_id"]
+            service.start()
+            service.scan("SO-PENDING")
+            service.mark_current_order_pending("SKU 被遮挡")
+            service.select_wave(wave_id)
+
+            restored = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            restored.start()
+            result = restored.scan("SO-PENDING")
+            window = self.make_window_with_service(restored)
+            window.apply_scan_result(result)
+
+            self.assertEqual(result["status"], "pending")
+            self.assertFalse(result["release_ready"])
+            self.assertEqual(window.scan_gate_status.text(), "待处理")
+            self.assertIn("不可放行", window.scan_gate_sub.text())
+            self.assertIn("SKU 被遮挡", window.scan_gate_sub.text())
+            self.assertNotEqual(window.scan_gate_icon.text(), "✓")
 
 
 if __name__ == "__main__":

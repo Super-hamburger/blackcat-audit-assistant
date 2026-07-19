@@ -1046,7 +1046,7 @@ class MainWindow(QMainWindow):
         metric_row.setSpacing(10)
         self.scan_metric_total_card = self.info_card("本机已扫", "0", "当前电脑扫码数")
         self.scan_metric_pass_card = self.info_card("可放行", "0", "已完成且非待处理")
-        self.scan_metric_fail_card = self.info_card("异常", "0", "需要处理")
+        self.scan_metric_fail_card = self.info_card("扫码拦截", "0", "失败扫码次数")
         self.scan_metric_rate_card = self.info_card("扫码通过率", "--", "本机扫描结果")
         metric_row.addWidget(self.scan_metric_total_card)
         metric_row.addWidget(self.scan_metric_pass_card)
@@ -1168,7 +1168,7 @@ class MainWindow(QMainWindow):
         pass_icon.setAlignment(Qt.AlignCenter)
         self.scan_gate_icon = pass_icon
         gate_text = QVBoxLayout()
-        self.scan_gate_status = QLabel("待确认")
+        self.scan_gate_status = QLabel("未开始")
         self.scan_gate_status.setObjectName("ScanGateStatus")
         self.scan_gate_sub = QLabel("请先新增 Excel 波次")
         self.scan_gate_sub.setObjectName("ScanMutedText")
@@ -1313,6 +1313,7 @@ class MainWindow(QMainWindow):
 
         result = self.scan_service.scan(code)
         if result.get("status") == "wave_selection_required":
+            self.apply_scan_result(result)
             result = self.resolve_scan_wave_choice(result)
         self.apply_scan_result(result)
         if result.get("result") == "pass":
@@ -1326,7 +1327,10 @@ class MainWindow(QMainWindow):
     def resolve_scan_wave_choice(self, result):
         choices = result.get("wave_choices", [])
         labels = [
-            f"{choice.get('name', '')}（第 {index} 波次）"
+            (
+                f"{choice.get('name', '')}（第 {choice.get('wave_number', index)} 波次，"
+                f"{choice.get('order_count', 0)} 个订单）"
+            )
             for index, choice in enumerate(choices, start=1)
         ]
         selected_label, accepted = QInputDialog.getItem(
@@ -1390,18 +1394,25 @@ class MainWindow(QMainWindow):
         self.scan_current_result.setText(result.get("message", "等待扫码"))
         self.scan_success_time.setText("扫描时间  " + result.get("time", time.strftime("%H:%M:%S")))
 
-        if result.get("result") == "pass" and result.get("release_ready", True):
+        status = result.get("status")
+        if status in ("wave_selection_required", "wave_selection_cancelled"):
+            self.set_scan_status_visual(
+                "block",
+                "不可放行",
+                result.get("message", "重复单号：请先选择正确波次。"),
+            )
+        elif result.get("result") == "pass" and result.get("release_ready", True):
             self.set_scan_status_visual("pass", "放行中", "匹配成功，可以继续扫描")
         elif result.get("result") == "block":
             self.set_scan_status_visual("block", "已拦截", result.get("message", "扫码异常"))
-        elif result.get("status") == "order_selected":
+        elif status == "order_selected":
             self.set_scan_status_visual("ready", "待确认", "已选中出库单，请继续扫描 SKU")
-        elif result.get("status") == "pending":
+        elif status == "pending":
             self.set_scan_status_visual("paused", "待处理", result.get("message", "订单已标记待处理"))
-        elif result.get("status") == "matched":
+        elif status == "matched":
             self.set_scan_status_visual("ready", "待确认", result.get("message", "仍有商品待确认"))
-        elif result.get("status") == "wave_selected":
-            self.set_scan_status_visual("ready", "未开始", "已切换波次，请扫描出库单号")
+        elif status in ("started", "paused", "resumed", "wave_selected"):
+            self._apply_scan_steady_status(summary)
 
         confirmation_enabled = bool(summary.get("active")) and not bool(summary.get("paused"))
         self.refresh_scan_detail_table(
@@ -1419,15 +1430,17 @@ class MainWindow(QMainWindow):
             self.scan_metric_pass_card,
             str(summary.get("direct_release_order_count", 0)),
         )
-        self.set_info_card_value(self.scan_metric_fail_card, str(summary.get("failed", 0)))
-        total_scans = int(summary.get("total_scans", 0) or 0)
+        failed = max(int(summary.get("failed", 0) or 0), 0)
+        self.set_info_card_value(self.scan_metric_fail_card, str(failed))
+        total_scans = max(int(summary.get("total_scans", 0) or 0), 0)
+        pass_rate = max(0.0, min(float(summary.get("pass_rate", 0) or 0), 100.0))
         if total_scans:
-            self.set_info_card_value(self.scan_metric_rate_card, f"{summary.get('pass_rate', 0):.1f}%")
+            self.set_info_card_value(self.scan_metric_rate_card, f"{pass_rate:.1f}%")
         else:
             self.set_info_card_value(self.scan_metric_rate_card, "--")
-        matched = int(summary.get("matched_count", 0) or 0)
-        matchable = int(summary.get("matchable_count", 0) or 0)
-        percent = int(summary.get("progress_percent", 0) or 0)
+        matchable = max(int(summary.get("matchable_count", 0) or 0), 0)
+        matched = max(0, min(int(summary.get("matched_count", 0) or 0), matchable))
+        percent = max(0, min(int(summary.get("progress_percent", 0) or 0), 100))
         self.scan_progress_bar.setValue(percent)
         self.scan_percent_label.setText(f"已匹配 {matched} / {matchable}（{percent}%）")
 
@@ -1470,8 +1483,10 @@ class MainWindow(QMainWindow):
         selected_index = 0
         for index, wave in enumerate(summary.get("waves", []), start=1):
             label = (
-                f"{wave.get('name', '')}（{wave.get('completed_order_count', 0)}/"
-                f"{wave.get('order_count', 0)}，{wave.get('pending_order_count', 0)}）"
+                f"{wave.get('name', '')}（总订单 {wave.get('order_count', 0)}｜"
+                f"可放行 {wave.get('completed_order_count', 0)}｜"
+                f"待处理 {wave.get('pending_order_count', 0)}｜"
+                f"待确认 {wave.get('incomplete_order_count', 0)}）"
             )
             self.scan_wave_selector.addItem(label, wave.get("wave_id", ""))
             if wave.get("wave_id") == current_wave_id:
@@ -1530,8 +1545,7 @@ class MainWindow(QMainWindow):
         else:
             self.scan_status_badge.setText("● 等待导入 Excel")
         if first_refresh:
-            subtitle = "点击开始验单后扫描出库单号" if loaded else "请先新增 Excel 波次"
-            self.set_scan_status_visual("ready", "待确认", subtitle)
+            self._apply_scan_steady_status(summary)
 
         current_order = summary.get("current_order") or "未选择"
         self.scan_current_order.setText(current_order)
@@ -1703,8 +1717,38 @@ class MainWindow(QMainWindow):
 
     def _reset_scan_status_visual_if_current(self, status_token):
         if getattr(self, "_scan_status_visual_token", None) == status_token:
-            self.scan_current_result.setText("等待扫码")
-            self.set_scan_status_visual("ready", "待确认", "请继续扫描出库单号或 SKU")
+            self._apply_scan_steady_status(self.scan_service.summary())
+
+    def _apply_scan_steady_status(self, summary):
+        loaded = bool(summary.get("loaded"))
+        active = bool(summary.get("active"))
+        paused = bool(summary.get("paused"))
+        order_status = summary.get("current_order_status", "none")
+        pending_reason = str(summary.get("current_order_pending_reason", "") or "")
+
+        if paused:
+            result_text = "已暂停"
+            visual = ("paused", "已暂停", "当前已暂停，不可继续确认。")
+        elif not active:
+            result_text = "未开始"
+            subtitle = "请点击开始验单。" if loaded else "请先新增 Excel 波次。"
+            visual = ("ready", "未开始", subtitle)
+        elif order_status == "pending":
+            result_text = f"待处理：{pending_reason}" if pending_reason else "待处理"
+            reason_text = f"：{pending_reason}" if pending_reason else ""
+            visual = ("paused", "待处理", f"当前订单不可放行{reason_text}。")
+        elif order_status == "release_ready":
+            result_text = "当前订单可放行"
+            visual = ("pass", "可放行", "当前订单已全部确认。")
+        elif order_status == "incomplete":
+            result_text = "等待确认"
+            visual = ("ready", "待确认", "当前订单仍有商品待确认。")
+        else:
+            result_text = "等待扫码"
+            visual = ("ready", "等待扫描", "请扫描出库单号。")
+
+        self.scan_current_result.setText(result_text)
+        self.set_scan_status_visual(*visual)
 
     def export_scan_unmatched_source_rows(self):
         if not self.scan_service.loaded:
