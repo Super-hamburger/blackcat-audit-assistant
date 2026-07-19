@@ -21,6 +21,7 @@ class FakeScanService:
         self.selector_wave_ids = []
         self.cancel_calls = 0
         self.clear_calls = 0
+        self.retry_calls = 0
         self._summary = summary or {
             "loaded": False,
             "active": False,
@@ -42,6 +43,8 @@ class FakeScanService:
             "current_order_status": "none",
             "current_order_pending_reason": "",
             "recent_logs": [],
+            "persist_failed": False,
+            "last_persist_error": "",
         }
 
     @property
@@ -120,6 +123,19 @@ class FakeScanService:
             "recent_logs": [],
         })
         return self.summary()
+
+    def retry_persist_state(self):
+        self.retry_calls += 1
+        self._summary["persist_failed"] = False
+        self._summary["last_persist_error"] = ""
+        return {
+            "status": "persist_recovered",
+            "result": "neutral",
+            "message": "本机验单状态已重新保存，安全锁已解除。",
+            "summary": self.summary(),
+            "items": [],
+            "persist_failed": False,
+        }
 
 
 class ScanCheckWorkbenchTest(unittest.TestCase):
@@ -679,21 +695,26 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             self.assertEqual(restarted_window.scan_gate_status.text(), "保存失败")
             self.assertNotEqual(restarted_window.scan_gate_icon.text(), "✓")
             self.assertEqual(restarted.summary()["direct_release_order_count"], 0)
+            self.assertEqual(restarted.summary()["pending_order_count"], 1)
+            self.assertTrue(hasattr(restarted_window, "scan_retry_save_button"))
+            self.assertTrue(restarted_window.scan_retry_save_button.isEnabled())
 
             restarted.start()
-            with patch.object(
-                restarted_store,
-                "save",
-                side_effect=OSError("state file locked"),
-            ):
-                restarted_window.apply_scan_result(restarted.scan("SO-PENDING-LOCK"))
+            restarted_window.apply_scan_result(restarted.scan("SO-PENDING-LOCK"))
             self.assertEqual(restarted_window.scan_gate_status.text(), "保存失败")
             self.assertNotEqual(restarted_window.scan_gate_icon.text(), "✓")
             self.assertEqual(restarted.summary()["direct_release_order_count"], 0)
+            self.assertEqual(restarted.summary()["pending_order_count"], 1)
 
-            recovered = service.select_wave(wave_id)
-            window.apply_scan_result(recovered)
-            self.assertFalse(recovered["persist_failed"])
+            restarted_window.apply_scan_result(restarted.select_wave(wave_id))
+            self.assertEqual(restarted_window.scan_gate_status.text(), "保存失败")
+            self.assertNotEqual(restarted_window.scan_gate_icon.text(), "✓")
+            self.assertEqual(restarted.summary()["pending_order_count"], 1)
+
+            self.assertTrue(hasattr(restarted_window, "retry_scan_state_save"))
+            restarted_window.retry_scan_state_save()
+            self.assertFalse(restarted.summary()["persist_failed"])
+            self.assertFalse(restarted_window.scan_retry_save_button.isEnabled())
 
             final_restart = ScanCheckService(state_store=ScanCheckStateStore(state_path))
             final_window = self.make_window_with_service(final_restart)
@@ -708,7 +729,19 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
     def test_lock_only_restart_keeps_clear_button_available_for_recovery(self):
         with tempfile.TemporaryDirectory() as root:
             state_store = ScanCheckStateStore(Path(root) / "scan-state.json")
-            state_store.save_safety_lock("本机验单状态保存失败，当前状态不可放行。")
+            state_store.save_safety_lock(
+                "本机验单状态保存失败，当前状态不可放行。",
+                {
+                    "schema_version": 1,
+                    "current_wave_id": "",
+                    "waves": [],
+                    "pending_orders": [],
+                    "recent_logs": [],
+                    "total_scans": 0,
+                    "passed": 0,
+                    "failed": 0,
+                },
+            )
             service = ScanCheckService(state_store=state_store)
 
             window = self.make_window_with_service(service)
@@ -716,6 +749,50 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             self.assertFalse(service.loaded)
             self.assertTrue(service.summary()["persist_failed"])
             self.assertTrue(window.scan_clear_button.isEnabled())
+
+    def test_clear_lock_delete_failure_explains_snapshot_recovery_in_real_window(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "clear-lock-failure.xlsx", [
+                ["SO-CLEAR-LOCK-UI", "SKU-CLEAR-LOCK-UI", 1, "清锁失败商品"],
+            ])
+            state_path = Path(root) / "scan-state.json"
+            state_store = ScanCheckStateStore(state_path)
+            service = ScanCheckService(state_store=state_store)
+            service.load_excel(source_path)
+            service.start()
+            service.scan("SO-CLEAR-LOCK-UI")
+            service.mark_current_order_pending("SKU 被遮挡")
+            window = self.make_window_with_service(service)
+
+            with (
+                patch("ui.main_window.QMessageBox.question", return_value=QMessageBox.Yes),
+                patch.object(
+                    state_store,
+                    "clear_safety_lock",
+                    side_effect=ValueError("safety lock cannot be removed"),
+                ),
+                patch("ui.main_window.show_warning"),
+            ):
+                window.clear_scan_data()
+
+            self.assertEqual(window.scan_gate_status.text(), "保存失败")
+            self.assertNotEqual(window.scan_gate_icon.text(), "✓")
+            self.assertIn("主状态已清空", window.scan_current_result.text())
+            self.assertIn("安全锁快照仍保留", window.scan_current_result.text())
+            self.assertFalse(state_path.exists())
+
+            QTest.qWait(1400)
+            self.application.processEvents()
+            self.assertEqual(window.scan_gate_status.text(), "保存失败")
+            self.assertNotEqual(window.scan_gate_icon.text(), "✓")
+
+            restarted = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            restarted_window = self.make_window_with_service(restarted)
+            self.assertTrue(restarted.summary()["persist_failed"])
+            self.assertEqual(restarted.summary()["pending_order_count"], 1)
+            self.assertEqual(restarted.summary()["direct_release_order_count"], 0)
+            self.assertEqual(restarted_window.scan_gate_status.text(), "保存失败")
+            self.assertNotEqual(restarted_window.scan_gate_icon.text(), "✓")
 
     def test_cross_order_and_cross_sku_restore_stay_red_in_real_window(self):
         cases = (

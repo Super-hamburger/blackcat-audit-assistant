@@ -13,6 +13,13 @@ from modules.scan_check.state_store import ScanCheckStateStore
 PENDING_REASONS = ("改发投函", "改发宅急便", "无 SKU", "SKU 被遮挡")
 STATE_SCHEMA_VERSION = 1
 STATE_KEY_SEPARATOR = "\u001f"
+PERSISTENCE_EXCEPTIONS = (
+    OSError,
+    UnicodeError,
+    ValueError,
+    TypeError,
+    AttributeError,
+)
 
 
 def normalize_code(value):
@@ -98,6 +105,8 @@ class ScanCheckService:
     started_at: float = 0.0
     _selection_order_key: str = ""
     _selection_wave_ids: list = field(default_factory=list)
+    _safety_snapshot_trusted: bool = False
+    _persist_failure_reason: str = ""
 
     order_aliases = ("出库单号", "出库单", "订单号", "单号", "参考单号", "发货单号", "order", "order no")
     sku_aliases = ("sku", "商品编码", "品番", "条码", "货号", "商品sku", "商品sku编码")
@@ -403,16 +412,35 @@ class ScanCheckService:
             return self._clear_failure_result()
         try:
             self.state_store.clear()
-        except OSError as error:
+        except PERSISTENCE_EXCEPTIONS as error:
             self._set_persist_failure(f"本机验单状态清空失败：{error}")
             return self._clear_failure_result()
         try:
             self.state_store.clear_safety_lock()
-        except (OSError, AttributeError) as error:
-            self._set_persist_failure(f"本机验单不可放行安全锁清除失败：{error}")
+        except PERSISTENCE_EXCEPTIONS as error:
+            self._set_persist_failure(
+                "本机验单主状态已清空，但不可放行安全锁清除失败："
+                f"{error}；内存数据和安全锁快照仍保留，重启后继续阻断。"
+            )
             return self._clear_failure_result()
         self._reset_memory()
         return self.summary()
+
+    def retry_persist_state(self):
+        if not self.persist_failed:
+            return self._state("persist_healthy", "本机验单状态无需重试保存。")
+        if not self._safety_snapshot_trusted:
+            self.last_persist_error = (
+                "本机验单不可放行安全锁无法可信恢复，禁止用旧主状态覆盖；"
+                "请清空验单数据后重新导入。"
+            )
+            return self._state("persist_failed", self.last_persist_error)
+        if not self._persist("明确重试保存", allow_unlock=True):
+            return self._state("persist_failed", self.last_persist_error)
+        return self._state(
+            "persist_recovered",
+            "本机验单状态已完整保存，不可放行安全锁已解除。",
+        )
 
     def current_items(self):
         wave = self._current_wave()
@@ -737,32 +765,64 @@ class ScanCheckService:
     def _pending_key(self, wave_id, order_key):
         return f"{wave_id}{STATE_KEY_SEPARATOR}{order_key}"
 
-    def _persist(self, action="更新验单状态"):
-        had_persist_failure = self.persist_failed
+    def _persist(self, action="更新验单状态", allow_unlock=False):
+        if self.persist_failed and not self._safety_snapshot_trusted:
+            return False
         try:
-            self.state_store.save(self._serialize_state())
-        except OSError as error:
+            state_snapshot = self._serialize_state()
+            self.state_store.save(state_snapshot)
+        except PERSISTENCE_EXCEPTIONS as error:
             self._set_persist_failure(f"本机验单状态保存失败（{action}）：{error}")
             return False
-        if had_persist_failure:
+
+        if self.persist_failed and not allow_unlock:
+            try:
+                self.state_store.save_safety_lock(
+                    self._persist_failure_reason or self.last_persist_error,
+                    state_snapshot,
+                    snapshot_trusted=True,
+                )
+            except PERSISTENCE_EXCEPTIONS as error:
+                self.last_persist_error = (
+                    f"{self.last_persist_error.rstrip('。')}；"
+                    f"不可放行安全锁快照更新失败：{error}。"
+                )
+            return False
+
+        if self.persist_failed and allow_unlock:
             try:
                 self.state_store.clear_safety_lock()
-            except (OSError, AttributeError) as error:
-                self._set_persist_failure(f"本机验单不可放行安全锁清除失败：{error}")
+            except PERSISTENCE_EXCEPTIONS as error:
+                self._set_persist_failure(
+                    f"本机验单不可放行安全锁清除失败：{error}",
+                    state_snapshot=state_snapshot,
+                )
                 return False
         self.last_persist_error = ""
         self.persist_failed = False
+        self._persist_failure_reason = ""
+        self._safety_snapshot_trusted = False
         return True
 
-    def _set_persist_failure(self, reason):
+    def _set_persist_failure(self, reason, state_snapshot=None):
+        snapshot_trusted = not (
+            self.persist_failed and not self._safety_snapshot_trusted
+        )
         failure_reason = str(reason).strip().rstrip("。")
         if "不可放行" not in failure_reason:
             failure_reason += "，当前状态不可放行"
         self.last_persist_error = failure_reason + "。"
+        self._persist_failure_reason = self.last_persist_error
         self.persist_failed = True
+        self._safety_snapshot_trusted = snapshot_trusted
         try:
-            self.state_store.save_safety_lock(self.last_persist_error)
-        except (OSError, UnicodeError, ValueError, TypeError, AttributeError) as error:
+            snapshot = state_snapshot if state_snapshot is not None else self._serialize_state()
+            self.state_store.save_safety_lock(
+                self.last_persist_error,
+                snapshot,
+                snapshot_trusted=snapshot_trusted,
+            )
+        except PERSISTENCE_EXCEPTIONS as error:
             self.last_persist_error = (
                 f"{self.last_persist_error}；不可放行安全锁写入失败：{error}"
             )
@@ -775,19 +835,35 @@ class ScanCheckService:
             return
         try:
             payload = load_lock()
-        except (OSError, UnicodeError, ValueError, TypeError, AttributeError) as error:
+        except PERSISTENCE_EXCEPTIONS as error:
             self.persist_failed = True
             self.last_persist_error = f"本机验单不可放行安全锁读取失败：{error}"
+            self._persist_failure_reason = self.last_persist_error
+            self._safety_snapshot_trusted = False
             return
         if not payload:
             return
         reason = str(payload.get("reason", "") or "未知保存失败")
         created_at = str(payload.get("created_at", "") or "未知时间")
+        snapshot_trusted = bool(payload.get("snapshot_trusted"))
+        if not self._restore_state_payload(payload.get("state_snapshot", {})):
+            self.persist_failed = True
+            self.last_persist_error = (
+                "本机验单不可放行安全锁快照恢复失败：数据结构不可信；"
+                "禁止使用旧主状态放行。"
+            )
+            self._persist_failure_reason = self.last_persist_error
+            self._safety_snapshot_trusted = False
+            return
         self.persist_failed = True
+        self._persist_failure_reason = reason
+        self._safety_snapshot_trusted = snapshot_trusted
         self.last_persist_error = (
             "本机验单状态保存失败：检测到跨重启不可放行安全锁。"
             f"原因：{reason}；创建时间：{created_at}。"
         )
+        if not snapshot_trusted:
+            self.last_persist_error += " 安全锁快照已标记为不可信，禁止重试覆盖旧主状态。"
 
     def _clear_failure_result(self):
         result = self._state("error", self.last_persist_error)
@@ -847,9 +923,16 @@ class ScanCheckService:
             if state_exists:
                 self.last_persist_error = "本机验单状态恢复失败：状态文件损坏，已安全回退到空态。"
             return
+        return self._restore_state_payload(payload)
+
+    def _restore_state_payload(self, payload):
+        if not isinstance(payload, dict):
+            self._reset_memory()
+            self.last_persist_error = "本机验单状态恢复失败：数据结构不可信，已安全回退到空态。"
+            return False
         if payload.get("schema_version") != STATE_SCHEMA_VERSION:
             self.last_persist_error = "本机验单状态恢复失败：状态版本不受支持，已安全回退到空态。"
-            return
+            return False
         try:
             wave_payloads = payload.get("waves", [])
             pending_payloads = payload.get("pending_orders", [])
@@ -903,7 +986,7 @@ class ScanCheckService:
         except (KeyError, TypeError, ValueError, AttributeError):
             self._reset_memory()
             self.last_persist_error = "本机验单状态恢复失败：数据结构不可信，已安全回退到空态。"
-            return
+            return False
 
         self.waves = restored_waves
         self.pending_order_records = restored_pending
@@ -926,6 +1009,7 @@ class ScanCheckService:
             self.last_persist_error = "本机验单状态中的当前波次无效，已安全清空选择后恢复。"
         elif restored_with_repairs:
             self.last_persist_error = "本机验单状态存在异常字段，已安全修正后恢复。"
+        return True
 
     def _restore_wave(self, data):
         if not isinstance(data, dict):
@@ -1183,6 +1267,8 @@ class ScanCheckService:
         self.recent_logs = []
         self.last_persist_error = ""
         self.persist_failed = False
+        self._persist_failure_reason = ""
+        self._safety_snapshot_trusted = False
         self.started_at = 0.0
         self._clear_wave_selection()
 

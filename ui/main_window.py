@@ -1024,8 +1024,12 @@ class MainWindow(QMainWindow):
         self.scan_pause_button.setEnabled(False)
         self.scan_clear_button = QPushButton("清空验单数据")
         self.scan_clear_button.clicked.connect(self.clear_scan_data)
+        self.scan_retry_save_button = QPushButton("重试保存状态")
+        self.scan_retry_save_button.clicked.connect(self.retry_scan_state_save)
+        self.scan_retry_save_button.setEnabled(False)
         action_row.addWidget(self.scan_start_button, 2)
         action_row.addWidget(self.scan_pause_button, 1)
+        action_row.addWidget(self.scan_retry_save_button, 1)
         action_row.addWidget(self.scan_clear_button, 1)
         scan_card.layout().addLayout(action_row)
         left_panel.addWidget(scan_card)
@@ -1407,6 +1411,7 @@ class MainWindow(QMainWindow):
         status = result.get("status")
         restore_error = str(summary.get("last_persist_error", "") or "")
         persist_failed = bool(result.get("persist_failed") or summary.get("persist_failed"))
+        self.scan_retry_save_button.setEnabled(persist_failed)
         if persist_failed:
             persist_error = restore_error or "本机验单状态保存失败，当前操作不可放行。"
             self.scan_status_badge.setText("● 本机验单状态保存失败")
@@ -1432,7 +1437,7 @@ class MainWindow(QMainWindow):
             self.set_scan_status_visual("paused", "待处理", result.get("message", "订单已标记待处理"))
         elif status == "matched":
             self.set_scan_status_visual("ready", "待确认", result.get("message", "仍有商品待确认"))
-        elif status in ("started", "paused", "resumed", "wave_selected"):
+        elif status in ("started", "paused", "resumed", "wave_selected", "persist_recovered"):
             self._apply_scan_steady_status(summary)
 
         confirmation_enabled = bool(summary.get("active")) and not bool(summary.get("paused"))
@@ -1559,6 +1564,7 @@ class MainWindow(QMainWindow):
         self.scan_start_button.setEnabled(loaded and not active)
         self.scan_pause_button.setEnabled(loaded and active)
         self.scan_pause_button.setText("继续" if paused else "暂停")
+        self.scan_retry_save_button.setEnabled(persist_failed)
         self.scan_clear_button.setEnabled(loaded or persist_failed)
         if persist_failed:
             self.scan_status_badge.setText("● 本机验单状态保存失败")
@@ -1668,6 +1674,14 @@ class MainWindow(QMainWindow):
         self.scan_success_time.setText("扫描时间  --")
         self.set_scan_status_visual("ready", "未开始", "请先新增 Excel 波次。")
         self.scan_input.clear()
+        self.scan_input.setFocus()
+
+    def retry_scan_state_save(self):
+        self.play_click_sound()
+        result = self.scan_service.retry_persist_state()
+        self.apply_scan_result(result)
+        if result.get("persist_failed"):
+            self.play_error_sound()
         self.scan_input.setFocus()
 
     def set_scan_table_item(self, table, row, col, value):
