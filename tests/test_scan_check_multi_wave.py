@@ -41,6 +41,17 @@ class FailingSafetyLockStateStore(ToggleFailingSaveStateStore):
         raise OSError("safety lock unavailable")
 
 
+class ToggleFailingSafetyLockSaveStateStore(ToggleFailingSaveStateStore):
+    def __init__(self, path, fail_saves=False, fail_safety_lock_saves=False):
+        super().__init__(path, fail_saves=fail_saves)
+        self.fail_safety_lock_saves = fail_safety_lock_saves
+
+    def save_safety_lock(self, reason, state_snapshot, snapshot_trusted=True):
+        if self.fail_safety_lock_saves:
+            raise OSError("safety lock snapshot cannot be updated")
+        super().save_safety_lock(reason, state_snapshot, snapshot_trusted)
+
+
 class FailingSafetyLockClearStateStore(ToggleFailingSaveStateStore):
     def clear_safety_lock(self):
         raise ValueError("safety lock cannot be removed")
@@ -784,6 +795,45 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertEqual(selected["status"], "pending")
         self.assertFalse(selected["release_ready"])
         self.assertIn("SKU 被遮挡", selected["message"])
+
+    def test_failed_locked_snapshot_update_cannot_retry_an_old_completed_snapshot(self):
+        source_path = self.create_excel(
+            "stale-completed-lock.xlsx",
+            [["SO-STALE-LOCK", "SKU-STALE-LOCK", 1, "旧完成锁商品"]],
+        )
+        state_store = ToggleFailingSafetyLockSaveStateStore(self.state_path)
+        service = ScanCheckService(state_store=state_store)
+        service.load_excel(source_path, wave_name="旧完成锁波次")
+        service.start()
+        service.scan("SO-STALE-LOCK")
+        completed = service.confirm_current_item("SKU-STALE-LOCK")
+        self.assertTrue(completed["release_ready"])
+
+        state_store.fail_saves = True
+        first_failure = service.scan("SO-STALE-LOCK")
+        self.assertTrue(first_failure["persist_failed"])
+        old_lock = json.loads(self.safety_lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(old_lock["state_snapshot"]["pending_orders"], [])
+        main_before_pending = self.state_path.read_text(encoding="utf-8")
+
+        state_store.fail_saves = False
+        state_store.fail_safety_lock_saves = True
+        pending = service.mark_current_order_pending("SKU 被遮挡")
+
+        self.assertTrue(pending["persist_failed"])
+        self.assertEqual(pending["summary"]["pending_order_count"], 1)
+        self.assertEqual(pending["summary"]["direct_release_order_count"], 0)
+        self.assertIn("安全锁快照更新失败", pending["message"])
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), main_before_pending)
+
+        restarted = self.create_service()
+        retry = restarted.retry_persist_state()
+
+        self.assertTrue(retry["persist_failed"])
+        self.assertFalse(retry["release_ready"])
+        self.assertEqual(retry["summary"]["direct_release_order_count"], 0)
+        self.assertIn("无法可信恢复", retry["message"])
+        self.assertTrue(self.safety_lock_path.exists())
 
     def test_safety_lock_write_failure_is_reported_without_unlocking_memory(self):
         source_path = self.create_excel(

@@ -753,14 +753,17 @@ class ScanCheckService:
     def _direct_release_order_count(self):
         if self.persist_failed:
             return 0
-        count = 0
+        return len(self._release_eligible_order_keys())
+
+    def _release_eligible_order_keys(self):
+        release_eligible = set()
         for wave in self.waves.values():
             for order_key, order in wave.orders.items():
                 if self._pending_key(wave.wave_id, order_key) in self.pending_order_records:
                     continue
                 if all(item.scanned >= item.quantity for item in order["items"].values()):
-                    count += 1
-        return count
+                    release_eligible.add((wave.wave_id, order_key))
+        return release_eligible
 
     def _pending_key(self, wave_id, order_key):
         return f"{wave_id}{STATE_KEY_SEPARATOR}{order_key}"
@@ -768,13 +771,8 @@ class ScanCheckService:
     def _persist(self, action="更新验单状态", allow_unlock=False):
         if self.persist_failed and not self._safety_snapshot_trusted:
             return False
-        try:
-            state_snapshot = self._serialize_state()
-            self.state_store.save(state_snapshot)
-        except PERSISTENCE_EXCEPTIONS as error:
-            self._set_persist_failure(f"本机验单状态保存失败（{action}）：{error}")
-            return False
 
+        state_snapshot = self._serialize_state()
         if self.persist_failed and not allow_unlock:
             try:
                 self.state_store.save_safety_lock(
@@ -787,6 +785,20 @@ class ScanCheckService:
                     f"{self.last_persist_error.rstrip('。')}；"
                     f"不可放行安全锁快照更新失败：{error}。"
                 )
+                return False
+            try:
+                self.state_store.save(state_snapshot)
+            except PERSISTENCE_EXCEPTIONS as error:
+                self._set_persist_failure(
+                    f"本机验单状态保存失败（{action}）：{error}",
+                    state_snapshot=state_snapshot,
+                )
+            return False
+
+        try:
+            self.state_store.save(state_snapshot)
+        except PERSISTENCE_EXCEPTIONS as error:
+            self._set_persist_failure(f"本机验单状态保存失败（{action}）：{error}")
             return False
 
         if self.persist_failed and allow_unlock:
@@ -855,15 +867,23 @@ class ScanCheckService:
             self._persist_failure_reason = self.last_persist_error
             self._safety_snapshot_trusted = False
             return
+        contains_release_eligible_orders = bool(self._release_eligible_order_keys())
         self.persist_failed = True
         self._persist_failure_reason = reason
-        self._safety_snapshot_trusted = snapshot_trusted
+        self._safety_snapshot_trusted = (
+            snapshot_trusted and not contains_release_eligible_orders
+        )
         self.last_persist_error = (
             "本机验单状态保存失败：检测到跨重启不可放行安全锁。"
             f"原因：{reason}；创建时间：{created_at}。"
         )
         if not snapshot_trusted:
             self.last_persist_error += " 安全锁快照已标记为不可信，禁止重试覆盖旧主状态。"
+        elif contains_release_eligible_orders:
+            self.last_persist_error += (
+                " 安全锁快照包含可直接放行订单，无法排除后续阻断状态未写入；"
+                "已按不可信快照继续阻断，禁止重试覆盖。"
+            )
 
     def _clear_failure_result(self):
         result = self._state("error", self.last_persist_error)
