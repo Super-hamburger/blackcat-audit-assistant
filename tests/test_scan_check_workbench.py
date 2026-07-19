@@ -589,6 +589,9 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
                 self.assertEqual(window.scan_gate_status.text(), "保存失败")
                 self.assertNotEqual(window.scan_gate_icon.text(), "✓")
                 self.assertNotIn("可放行", window.scan_current_result.text())
+                wave_label = window.scan_wave_selector.itemText(1)
+                self.assertIn("可放行 0", wave_label)
+                self.assertNotIn("可放行 1", wave_label)
 
             assert_persistent_save_block()
             QTest.qWait(1400)
@@ -663,6 +666,45 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
                 assert_persistent_restore_block()
                 self.assertEqual(state_path.read_text(encoding="utf-8"), damaged_state)
                 self.assertTrue(source_path.exists())
+
+    def test_import_save_failure_is_not_overwritten_by_success_visual(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "import-save-failure.xlsx", [
+                ["SO-IMPORT", "SKU-A", 1, "商品 A"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            window = self.make_window_with_service(service)
+            import_sound_calls = []
+            error_sound_calls = []
+            window.play_click_sound = lambda: None
+            window.sound_engine.play_import = lambda: import_sound_calls.append(True)
+            window.play_error_sound = lambda: error_sound_calls.append(True)
+
+            with (
+                patch(
+                    "ui.main_window.QFileDialog.getOpenFileName",
+                    return_value=(str(source_path), "Excel 文件 (*.xlsx *.xlsm)"),
+                ),
+                patch.object(
+                    service.state_store,
+                    "save",
+                    side_effect=OSError("state file locked"),
+                ),
+                patch("ui.main_window.show_info") as show_success,
+                patch("ui.main_window.show_warning") as show_failure,
+            ):
+                window.choose_scan_excel()
+
+            self.assertTrue(service.summary()["persist_failed"])
+            self.assertEqual(window.scan_gate_status.text(), "保存失败")
+            self.assertNotEqual(window.scan_gate_icon.text(), "✓")
+            self.assertIn("本机验单状态保存失败", window.scan_current_result.text())
+            self.assertFalse(import_sound_calls)
+            self.assertTrue(error_sound_calls)
+            show_success.assert_not_called()
+            self.assertIn("保存失败", show_failure.call_args.args[1])
 
 
 if __name__ == "__main__":

@@ -575,6 +575,8 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertTrue(failed["persist_failed"])
         self.assertFalse(failed["release_ready"])
         self.assertEqual(failed["summary"]["direct_release_order_count"], 0)
+        self.assertEqual(failed["summary"]["current_order_status"], "persist_failed")
+        self.assertEqual(failed["summary"]["waves"][0]["completed_order_count"], 0)
 
         state_store.fail_saves = False
         recovered = service.select_wave(wave_id)

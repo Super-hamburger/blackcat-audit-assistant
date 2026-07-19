@@ -1235,6 +1235,15 @@ class MainWindow(QMainWindow):
             summary = self.scan_service.load_excel(path)
             self.scan_excel_path.setText(path)
             self.refresh_scan_workbench()
+            if summary.get("persist_failed"):
+                persist_error = str(
+                    summary.get("last_persist_error")
+                    or "本机验单状态保存失败，当前波次不可放行。"
+                )
+                self.scan_input.setFocus()
+                self.play_error_sound()
+                show_warning(self, "保存失败", persist_error)
+                return
             current_wave = next(
                 (
                     wave for wave in summary.get("waves", [])

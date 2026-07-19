@@ -670,7 +670,10 @@ class ScanCheckService:
             if self._pending_key(wave.wave_id, order_key) in self.pending_order_records:
                 pending_order_count += 1
                 continue
-            if all(item.scanned >= item.quantity for item in order["items"].values()):
+            if (
+                not self.persist_failed
+                and all(item.scanned >= item.quantity for item in order["items"].values())
+            ):
                 completed_order_count += 1
         incomplete_order_count = max(
             len(wave.orders) - completed_order_count - pending_order_count,
@@ -691,6 +694,8 @@ class ScanCheckService:
         }
 
     def _current_order_status(self):
+        if self.persist_failed:
+            return "persist_failed", ""
         wave = self._current_wave()
         if not wave or not self.current_order or self.current_order not in wave.orders:
             return "none", ""
