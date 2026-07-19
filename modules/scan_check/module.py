@@ -364,12 +364,14 @@ class ScanCheckService:
         return str(output)
 
     def clear_all_data(self):
-        self._reset_memory()
         try:
             self.state_store.clear()
-            self.last_persist_error = ""
         except OSError as error:
             self.last_persist_error = f"本机验单状态清空失败：{error}"
+            result = self._state("error", self.last_persist_error)
+            result["result"] = "block"
+            return result
+        self._reset_memory()
         return self.summary()
 
     def current_items(self):
@@ -542,6 +544,7 @@ class ScanCheckService:
         if count_scan:
             self.total_scans += 1
             self.failed += 1
+            self._persist()
         result = self._state("blocked", reason)
         result["result"] = "block"
         result["order_number"] = order_number or result.get("order_number", "")
@@ -620,6 +623,9 @@ class ScanCheckService:
             "waves": [self._serialize_wave(wave) for wave in self.waves.values()],
             "pending_orders": [record.__dict__.copy() for record in self.pending_order_records.values()],
             "recent_logs": self.recent_logs[:100],
+            "total_scans": self.total_scans,
+            "passed": self.passed,
+            "failed": self.failed,
         }
 
     def _serialize_wave(self, wave):
@@ -660,6 +666,9 @@ class ScanCheckService:
                 record = PendingOrder(**record_data)
                 if record.wave_id in restored_waves:
                     restored_pending[self._pending_key(record.wave_id, record.order_key)] = record
+            restored_total_scans = int(payload.get("total_scans", 0) or 0)
+            restored_passed = int(payload.get("passed", 0) or 0)
+            restored_failed = int(payload.get("failed", 0) or 0)
         except (KeyError, TypeError, ValueError):
             return
 
@@ -672,14 +681,9 @@ class ScanCheckService:
         self.active = False
         self.paused = False
         self.started_at = 0.0
-        self.total_scans = sum(
-            item.scanned
-            for wave in self.waves.values()
-            for order in wave.orders.values()
-            for item in order["items"].values()
-        )
-        self.passed = self.total_scans
-        self.failed = 0
+        self.total_scans = restored_total_scans
+        self.passed = restored_passed
+        self.failed = restored_failed
 
     def _restore_wave(self, data):
         orders = {}

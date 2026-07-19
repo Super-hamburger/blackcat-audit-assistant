@@ -19,6 +19,11 @@ class FailingSaveStateStore:
         raise OSError("disk unavailable")
 
 
+class FailingClearStateStore(ScanCheckStateStore):
+    def clear(self):
+        raise OSError("state file locked")
+
+
 class ScanCheckMultiWaveTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -150,6 +155,58 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
 
         self.assertEqual(summary["wave_count"], 1)
         self.assertIn("disk unavailable", summary["last_persist_error"])
+
+    def test_clear_failure_preserves_memory_and_returns_error_result(self):
+        source_path = self.create_excel("clear-error.xlsx", [["SO-800", "SKU-C", 1, "商品 C"]])
+        state_store = FailingClearStateStore(self.state_path)
+        service = ScanCheckService(state_store=state_store)
+        service.load_excel(source_path, wave_name="不可清空波次")
+        service.start()
+        service.scan("SO-800")
+        service.scan("SKU-C")
+        service.mark_current_order_pending("改发投函")
+        before = service.summary()
+
+        result = service.clear_all_data()
+
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["result"], "block")
+        self.assertIn("state file locked", result["message"])
+        after = service.summary()
+        for key in (
+            "waves",
+            "wave_count",
+            "current_wave_id",
+            "current_order_key",
+            "active",
+            "paused",
+            "matched_count",
+            "pending_order_count",
+            "recent_logs",
+        ):
+            self.assertEqual(after[key], before[key], key)
+        self.assertTrue(self.state_path.exists())
+        self.assertIn("state file locked", after["last_persist_error"])
+
+    def test_restart_restores_scan_counters_without_counting_manual_confirmation_as_scan(self):
+        source_path = self.create_excel("statistics.xlsx", [["SO-900", "SKU-S", 1, "商品 S"]])
+        service = self.create_service()
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-900")
+        service.confirm_current_item("SKU-S")
+        service.scan("UNKNOWN-SKU")
+        before = service.summary()
+        self.assertEqual(before["total_scans"], 1)
+        self.assertEqual(before["matched_count"], 1)
+
+        restored = self.create_service()
+        after = restored.summary()
+
+        self.assertEqual(after["matched_count"], before["matched_count"])
+        self.assertEqual(after["total_scans"], before["total_scans"])
+        self.assertEqual(after["passed"], before["passed"])
+        self.assertEqual(after["failed"], before["failed"])
 
 
 if __name__ == "__main__":
