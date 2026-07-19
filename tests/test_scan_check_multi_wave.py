@@ -311,7 +311,7 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
             wave_summary["order_count"],
         )
 
-    def test_restore_normalizes_indexes_confirmations_and_scan_statistics(self):
+    def test_restore_rejects_untrusted_indexes_and_confirmation_counts(self):
         source_path = self.create_excel("damaged-counts.xlsx", [["SO-1110", "SKU-A", 1, "商品 A"]])
         service = self.create_service()
         service.load_excel(source_path)
@@ -321,21 +321,76 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         wave["orders"]["SO-1110"]["items"]["SKU-A"]["scanned"] = 9
         wave["pending_row_indexes_by_key"]["SO-1110\u001fSKU-A"] = [-1, 0, 3, "bad"]
         payload.update({"total_scans": 1, "passed": 9, "failed": 4})
+        damaged_state = json.dumps(payload, ensure_ascii=False)
+        self.state_path.write_text(damaged_state, encoding="utf-8")
+
+        restored = self.create_service()
+        summary = restored.summary()
+
+        self.assertFalse(summary["loaded"])
+        self.assertEqual(summary["wave_count"], 0)
+        self.assertEqual(summary["direct_release_order_count"], 0)
+        self.assertIn("恢复失败", summary["last_persist_error"])
+        self.assertIn("数据结构不可信", summary["last_persist_error"])
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), damaged_state)
+        self.assertTrue(source_path.exists())
+
+    def test_restore_rejects_matched_and_pending_index_overlap(self):
+        source_path = self.create_excel(
+            "overlapping-indexes.xlsx",
+            [["SO-OVERLAP", "SKU-A", 1, "商品 A"]],
+        )
+        service = self.create_service()
+        service.load_excel(source_path, wave_name="重叠索引波次")
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        wave = payload["waves"][0]
+        wave["matched_row_indexes"] = [0]
+        wave["pending_row_indexes_by_key"]["SO-OVERLAP\u001fSKU-A"] = [0]
+        damaged_state = json.dumps(payload, ensure_ascii=False)
+        self.state_path.write_text(damaged_state, encoding="utf-8")
+
+        restored = self.create_service()
+        summary = restored.summary()
+
+        self.assertFalse(summary["loaded"])
+        self.assertEqual(summary["wave_count"], 0)
+        self.assertEqual(summary["direct_release_order_count"], 0)
+        self.assertIn("恢复失败", summary["last_persist_error"])
+        self.assertIn("数据结构不可信", summary["last_persist_error"])
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), damaged_state)
+        self.assertTrue(source_path.exists())
+
+    def test_restore_accepts_valid_index_lists_in_any_order(self):
+        source_path = self.create_excel("reordered-indexes.xlsx", [
+            ["SO-ORDER", "SKU-A", 1, "商品 A"],
+            ["SO-ORDER", "SKU-A", 1, "商品 A"],
+            ["SO-ORDER", "SKU-A", 1, "商品 A"],
+            ["SO-ORDER", "SKU-A", 1, "商品 A"],
+        ])
+        service = self.create_service()
+        service.load_excel(source_path, wave_name="合法乱序波次")
+        service.start()
+        service.scan("SO-ORDER")
+        service.confirm_current_item("SKU-A")
+        service.confirm_current_item("SKU-A")
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        wave = payload["waves"][0]
+        wave["matched_row_indexes"] = [1, 0]
+        wave["pending_row_indexes_by_key"]["SO-ORDER\u001fSKU-A"] = [3, 2]
         self.state_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
         restored = self.create_service()
         summary = restored.summary()
 
-        self.assertEqual(summary["wave_count"], 1)
-        self.assertEqual(summary["matched_count"], 1)
-        self.assertEqual(summary["matchable_count"], 1)
-        self.assertEqual(summary["progress_percent"], 100)
-        self.assertEqual(summary["unmatched_row_count"], 0)
-        self.assertEqual(summary["passed"], 1)
-        self.assertEqual(summary["failed"], 0)
-        self.assertEqual(summary["pass_rate"], 100)
-        self.assertEqual(restored.waves[next(iter(restored.waves))].orders["SO-1110"]["items"]["SKU-A"].scanned, 1)
-        self.assertIn("已安全修正", summary["last_persist_error"])
+        self.assertTrue(summary["loaded"])
+        self.assertEqual(summary["matched_count"], 2)
+        self.assertEqual(summary["direct_release_order_count"], 0)
+        restored_wave = next(iter(restored.waves.values()))
+        self.assertEqual(restored_wave.matched_row_indexes, {0, 1})
+        self.assertEqual(
+            list(restored_wave.pending_row_indexes_by_key[("SO-ORDER", "SKU-A")]),
+            [3, 2],
+        )
 
     def test_restore_with_empty_orders_falls_back_to_empty_state_with_chinese_error(self):
         source_path = self.create_excel("empty-orders.xlsx", [["SO-1120", "SKU-A", 1, "商品 A"]])

@@ -918,9 +918,14 @@ class ScanCheckService:
                     or quantity <= 0
                 ):
                     raise ValueError("SKU 明细字段错误")
-                scanned, scanned_repaired = self._restore_nonnegative_int(item_data.get("scanned", 0))
-                bounded_scanned = min(scanned, quantity)
-                repaired = repaired or scanned_repaired or bounded_scanned != scanned
+                scanned = item_data.get("scanned", 0)
+                if (
+                    isinstance(scanned, bool)
+                    or not isinstance(scanned, int)
+                    or scanned < 0
+                    or scanned > quantity
+                ):
+                    raise ValueError("SKU 确认数量不可信")
                 row_number, row_number_repaired = self._restore_nonnegative_int(
                     item_data.get("row_number", 0)
                 )
@@ -934,7 +939,7 @@ class ScanCheckService:
                     sku=sku,
                     product_name=product_name,
                     quantity=quantity,
-                    scanned=bounded_scanned,
+                    scanned=scanned,
                     row_number=row_number,
                 )
             row_numbers = order_data.get("row_numbers", [])
@@ -993,64 +998,53 @@ class ScanCheckService:
         matched_indexes = []
         for index in raw_matched_indexes:
             if (
-                isinstance(index, int)
-                and not isinstance(index, bool)
-                and 0 <= index < len(eligible_rows)
-                and index not in matched_indexes
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or not 0 <= index < len(eligible_rows)
+                or index in matched_indexes
             ):
-                matched_indexes.append(index)
-            else:
-                repaired = True
+                raise ValueError("已匹配索引不可信")
+            matched_indexes.append(index)
         confirmed_quantity = sum(
             item.scanned
             for order in orders.values()
             for item in order["items"].values()
         )
-        if len(matched_indexes) > confirmed_quantity:
-            matched_indexes = matched_indexes[:confirmed_quantity]
-            repaired = True
-        elif len(matched_indexes) < confirmed_quantity:
-            confirmations_left = len(matched_indexes)
-            for order in orders.values():
-                for item in order["items"].values():
-                    normalized_scanned = min(item.scanned, confirmations_left)
-                    repaired = repaired or normalized_scanned != item.scanned
-                    item.scanned = normalized_scanned
-                    confirmations_left -= normalized_scanned
+        if len(matched_indexes) != confirmed_quantity:
+            raise ValueError("已匹配索引与确认数量不一致")
 
         raw_pending_indexes = data.get("pending_row_indexes_by_key", {})
         if not isinstance(raw_pending_indexes, dict):
             raise ValueError("待确认索引结构错误")
         pending_indexes = {}
         used_indexes = set(matched_indexes)
-        expected_encoded_keys = set()
+        expected_encoded_keys = {
+            f"{order_key}{STATE_KEY_SEPARATOR}{sku_key}"
+            for order_key, order in orders.items()
+            for sku_key in order["items"]
+        }
+        if set(raw_pending_indexes) != expected_encoded_keys:
+            raise ValueError("待确认索引键集合不一致")
         for order_key, order in orders.items():
             for sku_key, item in order["items"].items():
                 encoded_key = f"{order_key}{STATE_KEY_SEPARATOR}{sku_key}"
-                expected_encoded_keys.add(encoded_key)
-                indexes = raw_pending_indexes.get(encoded_key, [])
+                indexes = raw_pending_indexes[encoded_key]
                 if not isinstance(indexes, list):
                     raise ValueError("待确认索引列表结构错误")
                 valid_indexes = []
                 for index in indexes:
                     if (
-                        isinstance(index, int)
-                        and not isinstance(index, bool)
-                        and 0 <= index < len(eligible_rows)
-                        and index not in used_indexes
+                        isinstance(index, bool)
+                        or not isinstance(index, int)
+                        or not 0 <= index < len(eligible_rows)
+                        or index in used_indexes
                     ):
-                        if index not in source_indexes_by_key[(order_key, sku_key)]:
-                            raise ValueError("待确认索引的订单或 SKU 归属不一致")
-                        valid_indexes.append(index)
-                        used_indexes.add(index)
-                    else:
-                        repaired = True
+                        raise ValueError("待确认索引不可信或跨集合重叠")
+                    if index not in source_indexes_by_key[(order_key, sku_key)]:
+                        raise ValueError("待确认索引的订单或 SKU 归属不一致")
+                    valid_indexes.append(index)
+                    used_indexes.add(index)
                 remaining = item.quantity - item.scanned
-                if len(valid_indexes) > remaining:
-                    for index in valid_indexes[remaining:]:
-                        used_indexes.remove(index)
-                    valid_indexes = valid_indexes[:remaining]
-                    repaired = True
                 if len(valid_indexes) != remaining:
                     raise ValueError("确认数量与待确认索引不一致")
                 expected_matched_indexes = (
@@ -1065,9 +1059,7 @@ class ScanCheckService:
                 ):
                     raise ValueError("已匹配索引的订单或 SKU 归属不一致")
                 pending_indexes[(order_key, sku_key)] = deque(valid_indexes)
-        if set(raw_pending_indexes) != expected_encoded_keys:
-            repaired = True
-        if len(used_indexes) != len(eligible_rows):
+        if used_indexes != set(range(len(eligible_rows))):
             raise ValueError("匹配索引未完整覆盖源数据")
 
         return ScanWave(

@@ -706,6 +706,46 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             show_success.assert_not_called()
             self.assertIn("保存失败", show_failure.call_args.args[1])
 
+    def test_overlapping_restore_indexes_stay_red_in_real_window(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "overlapping-indexes.xlsx", [
+                ["SO-OVERLAP", "SKU-A", 1, "商品 A"],
+            ])
+            state_path = Path(root) / "scan-state.json"
+            service = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            summary = service.load_excel(source_path, wave_name="重叠索引波次")
+            wave_id = summary["waves"][0]["wave_id"]
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+            wave = payload["waves"][0]
+            wave["matched_row_indexes"] = [0]
+            wave["pending_row_indexes_by_key"]["SO-OVERLAP\u001fSKU-A"] = [0]
+            damaged_state = json.dumps(payload, ensure_ascii=False)
+            state_path.write_text(damaged_state, encoding="utf-8")
+
+            restored = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            window = self.make_window_with_service(restored)
+            window.play_scan_error_sound = lambda: None
+            window.play_click_sound = lambda: None
+
+            def assert_persistent_restore_block():
+                self.assertFalse(restored.summary()["loaded"])
+                self.assertEqual(restored.summary()["direct_release_order_count"], 0)
+                self.assertEqual(window.scan_gate_status.text(), "恢复失败")
+                self.assertNotEqual(window.scan_gate_icon.text(), "✓")
+                self.assertIn("数据结构不可信", window.scan_current_result.text())
+
+            assert_persistent_restore_block()
+            with patch("ui.main_window.show_warning"):
+                window.start_scan_session()
+            window.scan_input.setText("SO-OVERLAP")
+            window.handle_scan_input()
+            window.apply_scan_result(restored.select_wave(wave_id))
+            QTest.qWait(1400)
+            self.application.processEvents()
+            assert_persistent_restore_block()
+            self.assertEqual(state_path.read_text(encoding="utf-8"), damaged_state)
+            self.assertTrue(source_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
