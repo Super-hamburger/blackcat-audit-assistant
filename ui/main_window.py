@@ -1528,6 +1528,7 @@ class MainWindow(QMainWindow):
         loaded = bool(summary.get("loaded"))
         active = bool(summary.get("active"))
         paused = bool(summary.get("paused"))
+        restore_error = str(summary.get("last_persist_error", "") or "")
         self.refresh_scan_detail_table(
             items,
             confirmation_enabled=active and not paused,
@@ -1536,7 +1537,9 @@ class MainWindow(QMainWindow):
         self.scan_pause_button.setEnabled(loaded and active)
         self.scan_pause_button.setText("继续" if paused else "暂停")
         self.scan_clear_button.setEnabled(loaded)
-        if active:
+        if first_refresh and restore_error:
+            self.scan_status_badge.setText("● 验单状态恢复失败")
+        elif active:
             self.scan_status_badge.setText("● 已暂停" if paused else "● 验单中")
         elif loaded:
             self.scan_status_badge.setText(
@@ -1545,7 +1548,15 @@ class MainWindow(QMainWindow):
         else:
             self.scan_status_badge.setText("● 等待导入 Excel")
         if first_refresh:
-            self._apply_scan_steady_status(summary)
+            if restore_error:
+                self.scan_current_result.setText(restore_error)
+                self.set_scan_status_visual(
+                    "persistent_block",
+                    "恢复失败",
+                    restore_error,
+                )
+            else:
+                self._apply_scan_steady_status(summary)
 
         current_order = summary.get("current_order") or "未选择"
         self.scan_current_order.setText(current_order)
@@ -1674,7 +1685,7 @@ class MainWindow(QMainWindow):
         self._scan_status_visual_token = status_token
         self.scan_gate_status.setText(title)
         self.scan_gate_sub.setText(subtitle)
-        if state == "block":
+        if state in ("block", "persistent_block"):
             self.scan_gate_frame.setStyleSheet(
                 "background: #FEF2F2; border: 2px solid #DC2626; border-radius: 10px;"
             )
@@ -1683,10 +1694,11 @@ class MainWindow(QMainWindow):
             self.scan_gate_status.setStyleSheet("color: #DC2626;")
             self.scan_gate_sub.setStyleSheet("color: #991B1B;")
             self.scan_current_result.setStyleSheet("color: #DC2626; font-weight: 900;")
-            QTimer.singleShot(
-                1200,
-                lambda: self._reset_scan_status_visual_if_current(status_token),
-            )
+            if state == "block":
+                QTimer.singleShot(
+                    1200,
+                    lambda: self._reset_scan_status_visual_if_current(status_token),
+                )
         elif state == "paused":
             self.scan_gate_frame.setStyleSheet(
                 "background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 10px;"

@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from openpyxl import Workbook
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from modules.scan_check.module import ScanCheckService
@@ -315,6 +316,7 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
     def test_initial_scan_gate_does_not_show_release_state(self):
         window = self.make_window()
 
+        self.assertEqual(window.scan_status_badge.text(), "● 等待导入 Excel")
         self.assertEqual(window.scan_gate_status.text(), "未开始")
         self.assertNotIn("放行", window.scan_gate_status.text())
 
@@ -409,6 +411,37 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
         self.assertTrue(window.scan_start_button.isEnabled())
         self.assertFalse(window.scan_pause_button.isEnabled())
         self.assertNotIn("验单中", window.scan_status_badge.text())
+
+    def test_corrupt_restored_state_error_is_visible_and_not_auto_reset(self):
+        with tempfile.TemporaryDirectory() as root:
+            state_path = Path(root) / "scan-state.json"
+            state_path.write_text("{损坏", encoding="utf-8")
+            service = ScanCheckService(state_store=ScanCheckStateStore(state_path))
+            error = service.summary()["last_persist_error"]
+
+            window = self.make_window_with_service(service)
+            visible_text = " | ".join((
+                window.scan_status_badge.text(),
+                window.scan_gate_status.text(),
+                window.scan_gate_sub.text(),
+                window.scan_current_result.text(),
+            ))
+
+            self.assertIn("恢复失败", window.scan_status_badge.text())
+            self.assertEqual(window.scan_gate_status.text(), "恢复失败")
+            self.assertIn(error, visible_text)
+
+            QTest.qWait(1400)
+            self.application.processEvents()
+
+            visible_after_timer = " | ".join((
+                window.scan_status_badge.text(),
+                window.scan_gate_status.text(),
+                window.scan_gate_sub.text(),
+                window.scan_current_result.text(),
+            ))
+            self.assertEqual(window.scan_gate_status.text(), "恢复失败")
+            self.assertIn(error, visible_after_timer)
 
     def test_pass_then_duplicate_cancel_immediately_clears_green_release_visual(self):
         with tempfile.TemporaryDirectory() as root:
