@@ -1163,7 +1163,7 @@ class MainWindow(QMainWindow):
         self.scan_gate_frame = pass_box
         pass_layout = QHBoxLayout(pass_box)
         pass_layout.setContentsMargins(16, 16, 16, 16)
-        pass_icon = QLabel("✓")
+        pass_icon = QLabel("…")
         pass_icon.setObjectName("ScanStatusIcon")
         pass_icon.setAlignment(Qt.AlignCenter)
         self.scan_gate_icon = pass_icon
@@ -1529,6 +1529,9 @@ class MainWindow(QMainWindow):
             )
         else:
             self.scan_status_badge.setText("● 等待导入 Excel")
+        if first_refresh:
+            subtitle = "点击开始验单后扫描出库单号" if loaded else "请先新增 Excel 波次"
+            self.set_scan_status_visual("ready", "待确认", subtitle)
 
         current_order = summary.get("current_order") or "未选择"
         self.scan_current_order.setText(current_order)
@@ -1679,6 +1682,15 @@ class MainWindow(QMainWindow):
             self.scan_gate_status.setStyleSheet("color: #D97706;")
             self.scan_gate_sub.setStyleSheet("color: #92400E;")
             self.scan_current_result.setStyleSheet("color: #D97706; font-weight: 900;")
+        elif state == "ready":
+            self.scan_gate_frame.setStyleSheet(
+                "background: #EEF2FF; border: 1px solid #A5B4FC; border-radius: 10px;"
+            )
+            self.scan_gate_icon.setText("…")
+            self.scan_gate_icon.setStyleSheet("color: #4F46E5; font-size: 24px; font-weight: 900;")
+            self.scan_gate_status.setStyleSheet("color: #4F46E5;")
+            self.scan_gate_sub.setStyleSheet("color: #475569;")
+            self.scan_current_result.setStyleSheet("color: #C4B5FD; font-weight: 900;")
         else:
             self.scan_gate_frame.setStyleSheet(
                 "background: #F0FDF4; border: 1px solid #BBF7D0; border-radius: 10px;"
@@ -1687,8 +1699,7 @@ class MainWindow(QMainWindow):
             self.scan_gate_icon.setStyleSheet("color: #059669; font-size: 24px; font-weight: 900;")
             self.scan_gate_status.setStyleSheet("color: #059669;")
             self.scan_gate_sub.setStyleSheet("color: #64748B;")
-            result_color = "#A7F3D0" if state == "ready" else "#059669"
-            self.scan_current_result.setStyleSheet(f"color: {result_color}; font-weight: 900;")
+            self.scan_current_result.setStyleSheet("color: #059669; font-weight: 900;")
 
     def _reset_scan_status_visual_if_current(self, status_token):
         if getattr(self, "_scan_status_visual_token", None) == status_token:

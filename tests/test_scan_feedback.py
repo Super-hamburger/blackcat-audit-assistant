@@ -168,6 +168,26 @@ class ScanFeedbackTest(unittest.TestCase):
         self.assertIn("#E2E8F0", window.scan_success_time.styleSheet())
         self.assertIn("#C4B5FD", window.scan_current_sku.styleSheet())
 
+    def test_ready_status_visual_is_neutral_and_distinct_from_green_pass(self):
+        window = self.status_window()
+
+        MainWindow.set_scan_status_visual(window, "ready", "待确认", "仍有 1 件待确认")
+
+        ready_frame_style = window.scan_gate_frame.styleSheet()
+        ready_status_style = window.scan_gate_status.styleSheet()
+        ready_icon = window.scan_gate_icon.text()
+        self.assertEqual(ready_icon, "…")
+        self.assertIn("#EEF2FF", ready_frame_style)
+        self.assertIn("#4F46E5", ready_status_style)
+
+        MainWindow.set_scan_status_visual(window, "pass", "放行中", "订单已完成")
+
+        self.assertEqual(window.scan_gate_icon.text(), "✓")
+        self.assertIn("#F0FDF4", window.scan_gate_frame.styleSheet())
+        self.assertIn("#059669", window.scan_gate_status.styleSheet())
+        self.assertNotEqual(ready_frame_style, window.scan_gate_frame.styleSheet())
+        self.assertNotEqual(ready_status_style, window.scan_gate_status.styleSheet())
+
     def test_blocked_scan_reset_restores_waiting_text_only_for_current_token(self):
         window = MainWindow.__new__(MainWindow)
         window._scan_status_visual_token = 7
