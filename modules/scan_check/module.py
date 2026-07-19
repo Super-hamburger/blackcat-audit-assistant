@@ -309,7 +309,14 @@ class ScanCheckService:
         return self._state("wave_selection_cancelled", "重复单号：请先选择正确波次。")
 
     def confirm_current_item(self, sku):
-        return self._confirm_item(normalize_code(sku), str(sku or "").strip(), count_scan=False)
+        shown_sku = str(sku or "").strip()
+        if not self.loaded:
+            return self._fail(shown_sku, "", "未导入 Excel", count_scan=False)
+        if not self.active:
+            return self._fail(shown_sku, "", "请先点击开始验单", count_scan=False)
+        if self.paused:
+            return self._fail(shown_sku, "", "当前已暂停", count_scan=False)
+        return self._confirm_item(normalize_code(sku), shown_sku, count_scan=False)
 
     def mark_current_order_pending(self, reason):
         if reason not in PENDING_REASONS:
@@ -334,7 +341,7 @@ class ScanCheckService:
         self.pending_order_records[self._pending_key(wave.wave_id, self.current_order)] = record
         self._append_log(order["order_number"], "", f"标记待处理：{reason}")
         self._persist()
-        return self._state("pending", f"已标记待处理：{reason}。")
+        return self._state("pending", f"已标记待处理，不可放行：{reason}。")
 
     def pending_orders(self):
         records = sorted(
@@ -517,8 +524,23 @@ class ScanCheckService:
         action = "匹配成功" if count_scan else "人工确认成功"
         self._append_log(order["order_number"], item.sku, action)
         self._persist()
-        result = self._state("matched", "匹配成功，可以放行。", sku_key=sku_key)
+        remaining_count = sum(
+            max(order_item.quantity - order_item.scanned, 0)
+            for order_item in order["items"].values()
+        )
+        is_pending = self._pending_key(wave.wave_id, self.current_order) in self.pending_order_records
+        if is_pending:
+            status = "pending"
+            message = "已标记待处理，不可放行。"
+        elif remaining_count:
+            status = "matched"
+            message = f"{action}，仍有 {remaining_count} 件待确认。"
+        else:
+            status = "matched"
+            message = f"{action}，可以放行。"
+        result = self._state(status, message, sku_key=sku_key)
         result["result"] = "pass"
+        result["release_ready"] = not is_pending and remaining_count == 0
         return result
 
     def _select_order(self, wave_id, order_key):

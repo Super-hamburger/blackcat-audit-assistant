@@ -70,6 +70,8 @@ class FakeScanService:
 
     def cancel_wave_selection(self):
         self.cancel_calls += 1
+        self._summary["current_wave_id"] = ""
+        self._summary["current_order"] = ""
         return {
             "status": "wave_selection_cancelled",
             "message": "重复单号：请先选择正确波次。",
@@ -132,6 +134,7 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
 
     def test_detail_table_creates_confirmation_button_for_pending_sku(self):
         window = self.make_window()
+        window.scan_service._summary["active"] = True
         window.refresh_scan_detail_table([{
             "sku": "SKU-A", "product_name": "商品 A", "quantity": 1,
             "scanned": 0, "remaining": 1, "status": "未开始",
@@ -201,6 +204,102 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
         window.scan_wave_selector.setCurrentIndex(1)
 
         self.assertEqual(window.scan_service.selector_wave_ids, ["morning"])
+
+    def test_wave_selector_placeholder_cancels_current_wave_selection(self):
+        summary = {
+            "loaded": True,
+            "active": False,
+            "paused": False,
+            "waves": [{
+                "wave_id": "morning", "name": "morning", "order_count": 2,
+                "completed_order_count": 1, "pending_order_count": 0,
+            }],
+            "wave_count": 1,
+            "current_wave_id": "morning",
+            "current_order": "",
+            "order_count": 2,
+            "item_count": 2,
+            "total_scans": 0,
+            "failed": 0,
+            "pass_rate": 0,
+            "matched_count": 0,
+            "matchable_count": 2,
+            "progress_percent": 0,
+            "direct_release_order_count": 0,
+            "pending_order_count": 0,
+            "recent_logs": [],
+        }
+        window = self.make_window(summary)
+
+        self.assertFalse(window.scan_wave_selector.model().item(0).isEnabled())
+        window.scan_wave_selector.setCurrentIndex(0)
+
+        self.assertEqual(window.scan_service.cancel_calls, 1)
+        self.assertEqual(window.scan_wave_selector.currentData(), "")
+
+    def test_partial_match_result_does_not_show_release_state(self):
+        window = self.make_window()
+        visual_updates = []
+        window.set_scan_status_visual = lambda state, title, subtitle: visual_updates.append(
+            (state, title, subtitle)
+        )
+
+        window.apply_scan_result({
+            "status": "matched",
+            "result": "pass",
+            "release_ready": False,
+            "message": "人工确认成功，仍有 1 件待确认。",
+            "summary": window.scan_service.summary(),
+            "items": [],
+        })
+
+        self.assertEqual(
+            visual_updates[-1],
+            ("ready", "待确认", "人工确认成功，仍有 1 件待确认。"),
+        )
+
+    def test_initial_scan_gate_does_not_show_release_state(self):
+        window = self.make_window()
+
+        self.assertEqual(window.scan_gate_status.text(), "待确认")
+        self.assertNotIn("放行", window.scan_gate_status.text())
+
+    def test_order_selection_does_not_show_release_state(self):
+        window = self.make_window()
+        visual_updates = []
+        window.set_scan_status_visual = lambda state, title, subtitle: visual_updates.append(
+            (state, title, subtitle)
+        )
+
+        window.apply_scan_result({
+            "status": "order_selected",
+            "result": "neutral",
+            "message": "已选中出库单。",
+            "summary": window.scan_service.summary(),
+            "items": [],
+        })
+
+        self.assertEqual(
+            visual_updates[-1],
+            ("ready", "待确认", "已选中出库单，请继续扫描 SKU"),
+        )
+
+    def test_confirmation_button_is_disabled_while_paused_and_enabled_after_resume(self):
+        window = self.make_window()
+        item = {
+            "sku": "SKU-A", "product_name": "商品 A", "quantity": 1,
+            "scanned": 0, "remaining": 1, "status": "未开始",
+        }
+        window.scan_service._summary.update({"loaded": True, "active": True, "paused": True})
+
+        window.refresh_scan_detail_table([item])
+
+        self.assertFalse(window.scan_detail_table.cellWidget(0, 6).isEnabled())
+
+        window.scan_service._summary["paused"] = False
+        window.refresh_scan_detail_table([item])
+
+        self.assertTrue(window.scan_detail_table.cellWidget(0, 6).isEnabled())
 
     def test_pending_table_has_five_required_columns(self):
         window = self.make_window()

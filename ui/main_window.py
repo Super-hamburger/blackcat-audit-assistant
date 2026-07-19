@@ -1168,9 +1168,9 @@ class MainWindow(QMainWindow):
         pass_icon.setAlignment(Qt.AlignCenter)
         self.scan_gate_icon = pass_icon
         gate_text = QVBoxLayout()
-        self.scan_gate_status = QLabel("放行中")
+        self.scan_gate_status = QLabel("待确认")
         self.scan_gate_status.setObjectName("ScanGateStatus")
-        self.scan_gate_sub = QLabel("一扫正确，可以继续扫描")
+        self.scan_gate_sub = QLabel("请先新增 Excel 波次")
         self.scan_gate_sub.setObjectName("ScanMutedText")
         gate_text.addWidget(self.scan_gate_status)
         gate_text.addWidget(self.scan_gate_sub)
@@ -1271,7 +1271,7 @@ class MainWindow(QMainWindow):
         self.scan_status_badge.setText("● 验单中")
         self.scan_start_button.setEnabled(False)
         self.scan_pause_button.setEnabled(True)
-        self.set_scan_status_visual("ready", "放行中", "一扫正确，可以继续扫描")
+        self.set_scan_status_visual("ready", "待确认", "请扫描出库单号")
         self.apply_scan_result(result)
         self.scan_input.setFocus()
 
@@ -1281,7 +1281,11 @@ class MainWindow(QMainWindow):
         paused = bool(result.get("summary", {}).get("paused"))
         self.scan_pause_button.setText("继续" if paused else "暂停")
         self.scan_status_badge.setText("● 已暂停" if paused else "● 验单中")
-        self.set_scan_status_visual("paused" if paused else "ready", "已暂停" if paused else "放行中", result.get("message", ""))
+        self.set_scan_status_visual(
+            "paused" if paused else "ready",
+            "已暂停" if paused else "待确认",
+            result.get("message", ""),
+        )
         self.apply_scan_result(result)
         self.scan_input.setFocus()
 
@@ -1344,8 +1348,15 @@ class MainWindow(QMainWindow):
         )
 
     def select_scan_wave(self, index=None):
-        wave_id = self.scan_wave_selector.itemData(self.scan_wave_selector.currentIndex())
+        current_index = self.scan_wave_selector.currentIndex()
+        if current_index < 0:
+            return
+        wave_id = self.scan_wave_selector.itemData(current_index)
         if not wave_id:
+            result = dict(self.scan_service.cancel_wave_selection())
+            result["message"] = "已取消波次选择，请重新选择波次。"
+            self.apply_scan_result(result)
+            self.scan_input.setFocus()
             return
         result = self.scan_service.select_wave(wave_id)
         self.apply_scan_result(result)
@@ -1379,18 +1390,24 @@ class MainWindow(QMainWindow):
         self.scan_current_result.setText(result.get("message", "等待扫码"))
         self.scan_success_time.setText("扫描时间  " + result.get("time", time.strftime("%H:%M:%S")))
 
-        if result.get("result") == "pass":
+        if result.get("result") == "pass" and result.get("release_ready", True):
             self.set_scan_status_visual("pass", "放行中", "匹配成功，可以继续扫描")
         elif result.get("result") == "block":
             self.set_scan_status_visual("block", "已拦截", result.get("message", "扫码异常"))
         elif result.get("status") == "order_selected":
-            self.set_scan_status_visual("ready", "放行中", "已选中出库单，请继续扫描 SKU")
+            self.set_scan_status_visual("ready", "待确认", "已选中出库单，请继续扫描 SKU")
         elif result.get("status") == "pending":
             self.set_scan_status_visual("paused", "待处理", result.get("message", "订单已标记待处理"))
+        elif result.get("status") == "matched":
+            self.set_scan_status_visual("ready", "待确认", result.get("message", "仍有商品待确认"))
         elif result.get("status") == "wave_selected":
             self.set_scan_status_visual("ready", "未开始", "已切换波次，请扫描出库单号")
 
-        self.refresh_scan_detail_table(result.get("items", []))
+        confirmation_enabled = bool(summary.get("active")) and not bool(summary.get("paused"))
+        self.refresh_scan_detail_table(
+            result.get("items", []),
+            confirmation_enabled=confirmation_enabled,
+        )
         self.refresh_scan_pending_table()
         self.refresh_scan_log_tables()
 
@@ -1414,7 +1431,10 @@ class MainWindow(QMainWindow):
         self.scan_progress_bar.setValue(percent)
         self.scan_percent_label.setText(f"已匹配 {matched} / {matchable}（{percent}%）")
 
-    def refresh_scan_detail_table(self, items):
+    def refresh_scan_detail_table(self, items, confirmation_enabled=None):
+        if confirmation_enabled is None:
+            summary = self.scan_service.summary()
+            confirmation_enabled = bool(summary.get("active")) and not bool(summary.get("paused"))
         self.scan_detail_table.setRowCount(len(items))
         for row, item in enumerate(items):
             quantity = int(item.get("quantity", 0) or 0)
@@ -1431,7 +1451,7 @@ class MainWindow(QMainWindow):
             for col, value in enumerate(values):
                 self.set_scan_table_item(self.scan_detail_table, row, col, value)
             action_button = QPushButton("已完成" if remaining == 0 else "确认 1 件")
-            action_button.setEnabled(remaining > 0)
+            action_button.setEnabled(remaining > 0 and confirmation_enabled)
             if remaining > 0:
                 action_button.clicked.connect(
                     lambda checked=False, sku=item["sku"]: self.confirm_scan_item(sku)
@@ -1444,6 +1464,9 @@ class MainWindow(QMainWindow):
         previous_state = self.scan_wave_selector.blockSignals(True)
         self.scan_wave_selector.clear()
         self.scan_wave_selector.addItem("请选择波次", "")
+        placeholder_item = self.scan_wave_selector.model().item(0)
+        if placeholder_item is not None:
+            placeholder_item.setEnabled(False)
         selected_index = 0
         for index, wave in enumerate(summary.get("waves", []), start=1):
             label = (
@@ -1487,11 +1510,13 @@ class MainWindow(QMainWindow):
                 item_data = item.to_dict()
                 item_data["status"] = item.status
             items.append(item_data)
-        self.refresh_scan_detail_table(items)
-
         loaded = bool(summary.get("loaded"))
         active = bool(summary.get("active"))
         paused = bool(summary.get("paused"))
+        self.refresh_scan_detail_table(
+            items,
+            confirmation_enabled=active and not paused,
+        )
         self.scan_start_button.setEnabled(loaded and not active)
         self.scan_pause_button.setEnabled(loaded and active)
         self.scan_pause_button.setText("继续" if paused else "暂停")
@@ -1668,7 +1693,7 @@ class MainWindow(QMainWindow):
     def _reset_scan_status_visual_if_current(self, status_token):
         if getattr(self, "_scan_status_visual_token", None) == status_token:
             self.scan_current_result.setText("等待扫码")
-            self.set_scan_status_visual("ready", "放行中", "一扫正确，可以继续扫描")
+            self.set_scan_status_visual("ready", "待确认", "请继续扫描出库单号或 SKU")
 
     def export_scan_unmatched_source_rows(self):
         if not self.scan_service.loaded:

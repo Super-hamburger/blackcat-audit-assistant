@@ -261,6 +261,62 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertEqual(wave_summary["completed_order_count"], 1)
         self.assertEqual(wave_summary["pending_order_count"], 1)
 
+    def test_partial_confirmation_reports_remaining_items_without_release(self):
+        source_path = self.create_excel("partial.xlsx", [
+            ["SO-1400", "SKU-A", 1, "商品 A"],
+            ["SO-1400", "SKU-B", 1, "商品 B"],
+        ])
+        service = self.create_service()
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-1400")
+
+        result = service.confirm_current_item("SKU-A")
+
+        self.assertFalse(result["release_ready"])
+        self.assertIn("仍有 1 件待确认", result["message"])
+        self.assertNotIn("可以放行", result["message"])
+
+    def test_pending_order_confirmation_never_reports_release(self):
+        source_path = self.create_excel("pending-confirm.xlsx", [
+            ["SO-1500", "SKU-A", 1, "商品 A"],
+            ["SO-1500", "SKU-B", 1, "商品 B"],
+        ])
+        service = self.create_service()
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-1500")
+        service.confirm_current_item("SKU-A")
+
+        marked = service.mark_current_order_pending("SKU 被遮挡")
+        confirmed = service.confirm_current_item("SKU-B")
+
+        self.assertIn("已标记待处理，不可放行", marked["message"])
+        self.assertFalse(confirmed["release_ready"])
+        self.assertIn("已标记待处理，不可放行", confirmed["message"])
+        self.assertNotIn("可以放行", confirmed["message"])
+
+    def test_manual_confirmation_is_blocked_while_paused_and_recovers_after_resume(self):
+        source_path = self.create_excel("paused-confirm.xlsx", [["SO-1600", "SKU-A", 1, "商品 A"]])
+        service = self.create_service()
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-1600")
+        service.pause()
+
+        blocked = service.confirm_current_item("SKU-A")
+
+        self.assertEqual(blocked["result"], "block")
+        self.assertEqual(blocked["message"], "当前已暂停")
+        self.assertEqual(blocked["items"][0]["scanned"], 0)
+
+        service.pause()
+        confirmed = service.confirm_current_item("SKU-A")
+
+        self.assertEqual(confirmed["result"], "pass")
+        self.assertTrue(confirmed["release_ready"])
+        self.assertEqual(confirmed["items"][0]["scanned"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
