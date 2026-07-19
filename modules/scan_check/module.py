@@ -496,7 +496,7 @@ class ScanCheckService:
         wave.matched_row_indexes.add(pending_indexes.popleft())
         if count_scan:
             self.total_scans += 1
-        self.passed += 1
+            self.passed += 1
         action = "匹配成功" if count_scan else "人工确认成功"
         self._append_log(order["order_number"], item.sku, action)
         self._persist()

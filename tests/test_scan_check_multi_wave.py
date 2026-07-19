@@ -195,9 +195,20 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         service.start()
         service.scan("SO-900")
         service.confirm_current_item("SKU-S")
+
+        after_manual = service.summary()
+        self.assertEqual(after_manual["total_scans"], 0)
+        self.assertEqual(after_manual["passed"], 0)
+        self.assertEqual(after_manual["failed"], 0)
+        self.assertEqual(after_manual["pass_rate"], 0)
+        self.assertEqual(after_manual["matched_count"], 1)
+
         service.scan("UNKNOWN-SKU")
         before = service.summary()
         self.assertEqual(before["total_scans"], 1)
+        self.assertEqual(before["passed"], 0)
+        self.assertEqual(before["failed"], 1)
+        self.assertEqual(before["pass_rate"], 0)
         self.assertEqual(before["matched_count"], 1)
 
         restored = self.create_service()
@@ -207,6 +218,7 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertEqual(after["total_scans"], before["total_scans"])
         self.assertEqual(after["passed"], before["passed"])
         self.assertEqual(after["failed"], before["failed"])
+        self.assertEqual(after["pass_rate"], before["pass_rate"])
 
 
 if __name__ == "__main__":
