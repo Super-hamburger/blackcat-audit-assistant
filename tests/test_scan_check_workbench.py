@@ -215,6 +215,76 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
                 for row in range(3)
             ))
 
+    def test_scanning_unique_order_shows_clickable_hero_sku_and_confirms(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "hero-sku.xlsx", [
+                ["SO-ONE", "SKU-ONE", 1, "唯一商品"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(source_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.play_scan_success_sound = lambda: None
+            window.play_scan_error_sound = lambda: None
+            window.play_click_sound = lambda: None
+
+            window.scan_input.setText("SO-ONE")
+            window.handle_scan_input()
+
+            self.assertEqual(window.scan_current_sku.text(), "SKU-ONE")
+            self.assertTrue(window.scan_current_sku.isEnabled())
+            window.scan_current_sku.click()
+
+            self.assertEqual(window.scan_detail_table.item(0, 4).text(), "1")
+            self.assertFalse(window.scan_current_sku.isEnabled())
+
+    def test_multiple_skus_keep_hero_sku_confirmation_disabled(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "multiple-skus.xlsx", [
+                ["SO-MULTI", "SKU-A", 1, "商品 A"],
+                ["SO-MULTI", "SKU-B", 1, "商品 B"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(source_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.play_scan_success_sound = lambda: None
+            window.play_scan_error_sound = lambda: None
+            window.play_click_sound = lambda: None
+
+            window.scan_input.setText("SO-MULTI")
+            window.handle_scan_input()
+
+            self.assertEqual(window.scan_current_sku.text(), "请在下方选择 SKU")
+            self.assertFalse(window.scan_current_sku.isEnabled())
+
+    def test_pausing_scan_disables_unique_hero_sku_confirmation(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "paused-hero-sku.xlsx", [
+                ["SO-PAUSE", "SKU-PAUSE", 1, "暂停商品"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(source_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.play_scan_success_sound = lambda: None
+            window.play_scan_error_sound = lambda: None
+            window.play_click_sound = lambda: None
+
+            window.scan_input.setText("SO-PAUSE")
+            window.handle_scan_input()
+            self.assertTrue(window.scan_current_sku.isEnabled())
+
+            window.apply_scan_result(service.pause())
+
+            self.assertFalse(window.scan_current_sku.isEnabled())
+
     def test_duplicate_order_opens_wave_chooser_before_item_render(self):
         window = self.make_window()
         result = {

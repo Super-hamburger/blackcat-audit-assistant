@@ -1092,8 +1092,11 @@ class MainWindow(QMainWindow):
         sku_label = QLabel("SKU")
         sku_label.setObjectName("ScanFieldLabel")
         self.scan_sku_label = sku_label
-        self.scan_current_sku = QLabel("等待输入")
-        self.scan_current_sku.setObjectName("ScanFieldValue")
+        self.scan_current_sku = QPushButton("等待输入")
+        self.scan_current_sku.setObjectName("ScanHeroSkuButton")
+        self.scan_current_sku.setEnabled(False)
+        self.scan_current_sku.setToolTip("扫描出库单号后，点击唯一 SKU 即可确认匹配")
+        self.scan_current_sku.clicked.connect(self.confirm_current_hero_sku)
         self.scan_product_name = QLabel("商品名称：--")
         self.scan_product_name.setObjectName("ScanMutedText")
         sku_col.addWidget(sku_label)
@@ -1414,6 +1417,11 @@ class MainWindow(QMainWindow):
         self.refresh_scan_pending_table()
         self.scan_input.setFocus()
 
+    def confirm_current_hero_sku(self):
+        sku = getattr(self, "_scan_hero_confirm_sku", "")
+        if sku and self.scan_current_sku.isEnabled():
+            self.confirm_scan_item(sku)
+
     def mark_scan_order_pending(self):
         reason = self.scan_pending_reason.currentText()
         result = self.scan_service.mark_current_order_pending(reason)
@@ -1426,11 +1434,22 @@ class MainWindow(QMainWindow):
         self.update_scan_summary(summary)
         self.refresh_scan_wave_selector(summary)
 
+        items = result.get("items", [])
+        if not items and summary.get("current_order"):
+            items = self._scan_current_item_data()
+        confirmation_enabled = (
+            bool(summary.get("active"))
+            and not bool(summary.get("paused"))
+            and not bool(result.get("persist_failed") or summary.get("persist_failed"))
+        )
+        _, hero_product_name = self.refresh_scan_hero_sku(
+            items,
+            confirmation_enabled=confirmation_enabled,
+        )
+
         order_number = result.get("order_number") or summary.get("current_order") or "未选择"
-        sku = result.get("sku") or "等待输入"
-        product_name = result.get("product_name") or "--"
+        product_name = result.get("product_name") or hero_product_name or "--"
         self.scan_current_order.setText(order_number)
-        self.scan_current_sku.setText(sku)
         self.scan_product_name.setText("商品名称：" + product_name)
         self.scan_order_time.setText("出库时间：" + time.strftime("%Y-%m-%d %H:%M:%S"))
         self.scan_current_result.setText(result.get("message", "等待扫码"))
@@ -1474,10 +1493,6 @@ class MainWindow(QMainWindow):
         elif status in ("started", "paused", "resumed", "wave_selected", "persist_recovered"):
             self._apply_scan_steady_status(summary)
 
-        confirmation_enabled = bool(summary.get("active")) and not bool(summary.get("paused"))
-        items = result.get("items", [])
-        if not items and summary.get("current_order"):
-            items = self._scan_current_item_data()
         self.refresh_scan_detail_table(items, confirmation_enabled=confirmation_enabled)
         self.refresh_scan_pending_table()
         self.refresh_scan_log_tables()
@@ -1591,6 +1606,34 @@ class MainWindow(QMainWindow):
                     font.setBold(True)
                     item.setFont(font)
 
+    def refresh_scan_hero_sku(self, items, confirmation_enabled):
+        if len(items) != 1:
+            self._scan_hero_confirm_sku = ""
+            self.scan_current_sku.setText("请在下方选择 SKU" if items else "等待输入")
+            self.scan_current_sku.setEnabled(False)
+            self.scan_current_sku.setToolTip(
+                "该出库单有多个 SKU，请在下方明细中逐项确认" if items else "请先扫描出库单号"
+            )
+            return "", ""
+
+        item = items[0]
+        sku = str(item.get("sku", "") or "")
+        product_name = str(item.get("product_name", "") or "")
+        quantity = int(item.get("quantity", 0) or 0)
+        scanned = int(item.get("scanned", 0) or 0)
+        remaining = int(item.get("remaining", max(quantity - scanned, 0)) or 0)
+        can_confirm = bool(sku and remaining > 0 and confirmation_enabled)
+        self._scan_hero_confirm_sku = sku if can_confirm else ""
+        self.scan_current_sku.setText(sku or "等待输入")
+        self.scan_current_sku.setEnabled(can_confirm)
+        if can_confirm:
+            self.scan_current_sku.setToolTip("点击此 SKU 即可确认匹配")
+        elif sku and remaining == 0:
+            self.scan_current_sku.setToolTip("该 SKU 已确认")
+        else:
+            self.scan_current_sku.setToolTip("当前不可确认，请检查验单状态")
+        return sku, product_name
+
     def _scan_current_item_data(self):
         items = []
         for item in self.scan_service.current_items():
@@ -1621,6 +1664,10 @@ class MainWindow(QMainWindow):
         self.refresh_scan_detail_table(
             items,
             confirmation_enabled=active and not paused,
+        )
+        self.refresh_scan_hero_sku(
+            items,
+            confirmation_enabled=active and not paused and not persist_failed,
         )
         self.scan_start_button.setEnabled(loaded and not active)
         self.scan_pause_button.setEnabled(loaded and active)
@@ -1661,7 +1708,6 @@ class MainWindow(QMainWindow):
         current_order = summary.get("current_order") or "未选择"
         self.scan_current_order.setText(current_order)
         if not items:
-            self.scan_current_sku.setText("等待输入")
             self.scan_product_name.setText("商品名称：--")
 
     def refresh_scan_log_tables(self):
@@ -1776,12 +1822,12 @@ class MainWindow(QMainWindow):
             for name in ("scan_order_time", "scan_product_name", "scan_success_time"):
                 if hasattr(self, name):
                     getattr(self, name).setStyleSheet("color: #E2E8F0;")
-            if hasattr(self, "scan_current_sku"):
+            if hasattr(self, "scan_current_sku") and not isinstance(self.scan_current_sku, QPushButton):
                 self.scan_current_sku.setStyleSheet("color: #C4B5FD;")
         else:
             for name in (
                 "scan_order_label", "scan_sku_label", "scan_order_time",
-                "scan_product_name", "scan_success_time", "scan_current_sku",
+                "scan_product_name", "scan_success_time",
             ):
                 if hasattr(self, name):
                     getattr(self, name).setStyleSheet("")
@@ -2448,10 +2494,25 @@ class MainWindow(QMainWindow):
             font-size: 12px;
             font-weight: 800;
         }
-        #ScanFieldValue {
-            color: #6D5DF6;
+        #ScanHeroSkuButton {
+            color: #C4B5FD;
+            background: #252C45;
+            border: 1px solid #5B4CF0;
+            border-radius: 12px;
+            padding: 8px 12px;
+            text-align: left;
             font-size: 18px;
             font-weight: 900;
+        }
+        #ScanHeroSkuButton:hover:enabled {
+            color: #FFFFFF;
+            background: #3B3564;
+            border: 2px solid #A78BFA;
+        }
+        #ScanHeroSkuButton:disabled {
+            color: #C4B5FD;
+            background: #252C45;
+            border: 1px solid #5B4CF0;
         }
         #ScanOrderHeroValue {
             color: #FFFFFF;
