@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from openpyxl import Workbook
+from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -239,6 +240,39 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
 
             self.assertEqual(window.scan_detail_table.item(0, 4).text(), "1")
             self.assertFalse(window.scan_current_sku.isEnabled())
+
+    def test_hero_confirmation_returns_focus_and_accepts_the_next_order(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "next-order-after-hero.xlsx", [
+                ["SO-FIRST", "SKU-FIRST", 1, "第一单商品"],
+                ["SO-NEXT", "SKU-NEXT", 1, "下一单商品"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(source_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.play_scan_success_sound = lambda: None
+            window.play_scan_error_sound = lambda: None
+            window.play_click_sound = lambda: None
+            window.show()
+            self.application.processEvents()
+
+            window.scan_input.setText("SO-FIRST")
+            window.handle_scan_input()
+            QTest.mouseClick(window.scan_current_sku, Qt.LeftButton)
+            self.application.processEvents()
+
+            self.assertTrue(window.scan_input.hasFocus())
+            self.assertIn("下一单出库单号", window.scan_gate_sub.text())
+            QTest.keyClicks(window.scan_input, "SO-NEXT")
+            QTest.keyClick(window.scan_input, Qt.Key_Tab)
+            self.application.processEvents()
+
+            self.assertEqual(window.scan_current_order.text(), "SO-NEXT")
+            self.assertEqual(window.scan_current_sku.text(), "SKU-NEXT")
+            self.assertTrue(window.scan_current_sku.isEnabled())
 
     def test_multiple_skus_keep_hero_sku_confirmation_disabled(self):
         with tempfile.TemporaryDirectory() as root:

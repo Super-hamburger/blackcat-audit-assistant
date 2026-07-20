@@ -1415,7 +1415,27 @@ class MainWindow(QMainWindow):
         result = self.scan_service.confirm_current_item(sku)
         self.apply_scan_result(result)
         self.refresh_scan_pending_table()
-        self.scan_input.setFocus()
+        if result.get("result") == "pass" and result.get("release_ready"):
+            marked_reason = str(
+                result.get("summary", {}).get("current_order_pending_reason", "") or ""
+            )
+            if marked_reason:
+                title = "已标记可放行"
+                message = (
+                    f"已标记：{marked_reason}，本单已确认可放行。"
+                    "请扫描下一单出库单号。"
+                )
+            else:
+                title = "本单可放行"
+                message = "本单已确认，可放行。请扫描下一单出库单号。"
+            self.scan_current_result.setText(message)
+            self.set_scan_status_visual("pass", title, message)
+        self.focus_scan_input_for_next_order()
+
+    def focus_scan_input_for_next_order(self):
+        self.scan_input.clear()
+        self.scan_input.setFocus(Qt.OtherFocusReason)
+        QTimer.singleShot(0, lambda: self.scan_input.setFocus(Qt.OtherFocusReason))
 
     def confirm_current_hero_sku(self):
         sku = getattr(self, "_scan_hero_confirm_sku", "")
