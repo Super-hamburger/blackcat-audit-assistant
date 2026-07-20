@@ -38,6 +38,12 @@ APP_BRAND = "MADE IN チュウ ビョ"
 SCAN_AUTO_SUBMIT_DELAY_MS = 150
 SCAN_AUTO_SUBMIT_MIN_LENGTH = 4
 SCAN_AUTO_SUBMIT_MAX_DURATION_MS = 1000
+SCAN_MARK_REASON_COLORS = {
+    "改发投函": "#F59E0B",
+    "改发宅急便": "#2563EB",
+    "无 SKU": "#DC2626",
+    "SKU 被遮挡": "#7C3AED",
+}
 
 
 def activate_english_keyboard_layout():
@@ -1049,7 +1055,7 @@ class MainWindow(QMainWindow):
         metric_row = QHBoxLayout()
         metric_row.setSpacing(10)
         self.scan_metric_total_card = self.info_card("本机已扫", "0", "当前电脑扫码数")
-        self.scan_metric_pass_card = self.info_card("可放行", "0", "已完成且非待处理")
+        self.scan_metric_pass_card = self.info_card("可放行", "0", "已全部确认，含已标记订单")
         self.scan_metric_fail_card = self.info_card("扫码拦截", "0", "失败扫码次数")
         self.scan_metric_rate_card = self.info_card("扫码通过率", "--", "本机扫描结果")
         metric_row.addWidget(self.scan_metric_total_card)
@@ -1123,11 +1129,11 @@ class MainWindow(QMainWindow):
 
         pending_action_row = QHBoxLayout()
         pending_action_row.setSpacing(8)
-        pending_label = QLabel("待处理原因")
+        pending_label = QLabel("标记原因")
         pending_label.setObjectName("ScanMutedText")
         self.scan_pending_reason = QComboBox()
         self.scan_pending_reason.addItems(list(PENDING_REASONS))
-        self.scan_pending_button = QPushButton("标记待处理")
+        self.scan_pending_button = QPushButton("标记订单")
         self.scan_pending_button.clicked.connect(self.mark_scan_order_pending)
         pending_action_row.addWidget(pending_label)
         pending_action_row.addWidget(self.scan_pending_reason, 1)
@@ -1183,18 +1189,40 @@ class MainWindow(QMainWindow):
         status_card.layout().addWidget(pass_box)
         right_panel.addWidget(status_card)
 
-        pending_card = self.create_card("待处理订单")
-        self.scan_pending_table = QTableWidget(0, 5)
+        pending_card = self.create_card("已标记订单（可放行）")
+        pending_filter_row = QHBoxLayout()
+        pending_filter_label = QLabel("筛选原因")
+        pending_filter_label.setObjectName("ScanMutedText")
+        self.scan_marked_reason_filter = QComboBox()
+        self.scan_marked_reason_filter.addItem("全部原因")
+        for reason in PENDING_REASONS:
+            self.scan_marked_reason_filter.addItem(reason)
+            index = self.scan_marked_reason_filter.count() - 1
+            self.scan_marked_reason_filter.setItemData(
+                index,
+                QColor(SCAN_MARK_REASON_COLORS.get(reason, "#64748B")),
+                Qt.BackgroundRole,
+            )
+        self.scan_marked_reason_filter.currentTextChanged.connect(
+            lambda _reason: self.refresh_scan_pending_table()
+        )
+        pending_filter_row.addWidget(pending_filter_label)
+        pending_filter_row.addWidget(self.scan_marked_reason_filter, 1)
+        pending_card.layout().addLayout(pending_filter_row)
+        self.scan_marked_summary = QLabel("已标记 0 单")
+        self.scan_marked_summary.setObjectName("ScanMutedText")
+        pending_card.layout().addWidget(self.scan_marked_summary)
+        self.scan_pending_table = QTableWidget(0, 6)
         self.scan_pending_table.setObjectName("DataTable")
         self.scan_pending_table.setHorizontalHeaderLabels(
-            ["波次", "出库单号", "原因", "时间", "SKU 进度"]
+            ["波次", "出库单号", "原因", "时间", "SKU 进度", "放行状态"]
         )
         self.scan_pending_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.scan_pending_table.verticalHeader().setVisible(False)
         self.scan_pending_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.scan_pending_table.setMinimumHeight(150)
         pending_card.layout().addWidget(self.scan_pending_table)
-        pending_export_btn = QPushButton("导出待处理订单")
+        pending_export_btn = QPushButton("导出已标记订单")
         pending_export_btn.clicked.connect(self.export_scan_pending_orders)
         pending_card.layout().addWidget(pending_export_btn)
         right_panel.addWidget(pending_card)
@@ -1427,24 +1455,30 @@ class MainWindow(QMainWindow):
                 "不可放行",
                 result.get("message", "重复单号：请先选择正确波次。"),
             )
+        elif status == "marked_release_ready":
+            self.set_scan_status_visual(
+                "pass",
+                "已标记可放行",
+                result.get("message", "SKU 已全部确认，可以放行。"),
+            )
         elif result.get("result") == "pass" and result.get("release_ready", True):
             self.set_scan_status_visual("pass", "放行中", "匹配成功，可以继续扫描")
         elif result.get("result") == "block":
             self.set_scan_status_visual("block", "已拦截", result.get("message", "扫码异常"))
         elif status == "order_selected":
             self.set_scan_status_visual("ready", "待确认", "已选中出库单，请继续扫描 SKU")
-        elif status == "pending":
-            self.set_scan_status_visual("paused", "待处理", result.get("message", "订单已标记待处理"))
+        elif status == "marked_incomplete":
+            self.set_scan_status_visual("paused", "已标记", result.get("message", "订单已标记，仍可继续确认"))
         elif status == "matched":
             self.set_scan_status_visual("ready", "待确认", result.get("message", "仍有商品待确认"))
         elif status in ("started", "paused", "resumed", "wave_selected", "persist_recovered"):
             self._apply_scan_steady_status(summary)
 
         confirmation_enabled = bool(summary.get("active")) and not bool(summary.get("paused"))
-        self.refresh_scan_detail_table(
-            result.get("items", []),
-            confirmation_enabled=confirmation_enabled,
-        )
+        items = result.get("items", [])
+        if not items and summary.get("current_order"):
+            items = self._scan_current_item_data()
+        self.refresh_scan_detail_table(items, confirmation_enabled=confirmation_enabled)
         self.refresh_scan_pending_table()
         self.refresh_scan_log_tables()
 
@@ -1510,8 +1544,8 @@ class MainWindow(QMainWindow):
         for index, wave in enumerate(summary.get("waves", []), start=1):
             label = (
                 f"{wave.get('name', '')}（总订单 {wave.get('order_count', 0)}｜"
-                f"可放行 {wave.get('completed_order_count', 0)}｜"
-                f"待处理 {wave.get('pending_order_count', 0)}｜"
+                f"可放行 {wave.get('release_ready_order_count', wave.get('completed_order_count', 0))}｜"
+                f"已标记 {wave.get('pending_order_count', 0)}｜"
                 f"待确认 {wave.get('incomplete_order_count', 0)}）"
             )
             self.scan_wave_selector.addItem(label, wave.get("wave_id", ""))
@@ -1522,6 +1556,21 @@ class MainWindow(QMainWindow):
 
     def refresh_scan_pending_table(self):
         records = self.scan_service.pending_orders()
+        selected_reason = self.scan_marked_reason_filter.currentText()
+        if selected_reason and selected_reason != "全部原因":
+            records = [record for record in records if record.get("reason") == selected_reason]
+        all_records = self.scan_service.pending_orders()
+        reason_counts = {
+            reason: sum(1 for record in all_records if record.get("reason") == reason)
+            for reason in PENDING_REASONS
+        }
+        summary_parts = [f"已标记 {len(all_records)} 单"]
+        summary_parts.extend(
+            f"{reason} {count}"
+            for reason, count in reason_counts.items()
+            if count
+        )
+        self.scan_marked_summary.setText("｜".join(summary_parts))
         self.scan_pending_table.setRowCount(len(records))
         for row, record in enumerate(records):
             values = [
@@ -1530,9 +1579,28 @@ class MainWindow(QMainWindow):
                 record.get("reason", ""),
                 record.get("marked_at", ""),
                 record.get("sku_progress", ""),
+                record.get("release_status", "待确认"),
             ]
             for col, value in enumerate(values):
-                self.set_scan_table_item(self.scan_pending_table, row, col, value)
+                item = self.set_scan_table_item(self.scan_pending_table, row, col, value)
+                if col == 2:
+                    color = SCAN_MARK_REASON_COLORS.get(str(value), "#64748B")
+                    item.setBackground(QColor(color))
+                    item.setForeground(QColor("#78350F" if color == "#F59E0B" else "#FFFFFF"))
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+
+    def _scan_current_item_data(self):
+        items = []
+        for item in self.scan_service.current_items():
+            if isinstance(item, dict):
+                item_data = dict(item)
+            else:
+                item_data = item.to_dict()
+                item_data["status"] = item.status
+            items.append(item_data)
+        return items
 
     def refresh_scan_workbench(self):
         summary = self.scan_service.summary()
@@ -1543,14 +1611,7 @@ class MainWindow(QMainWindow):
         self.refresh_scan_pending_table()
         self.refresh_scan_log_tables()
 
-        items = []
-        for item in self.scan_service.current_items():
-            if isinstance(item, dict):
-                item_data = dict(item)
-            else:
-                item_data = item.to_dict()
-                item_data["status"] = item.status
-            items.append(item_data)
+        items = self._scan_current_item_data()
         loaded = bool(summary.get("loaded"))
         active = bool(summary.get("active"))
         paused = bool(summary.get("paused"))
@@ -1621,10 +1682,10 @@ class MainWindow(QMainWindow):
                     table_item.setForeground(QColor("#059669"))
 
     def export_scan_pending_orders(self):
-        default_path = Path.home() / "Desktop" / f"扫码验单待处理_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
+        default_path = Path.home() / "Desktop" / f"扫码验单已标记_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
         path, _ = QFileDialog.getSaveFileName(
             self,
-            "导出待处理订单",
+            "导出已标记订单",
             str(default_path),
             "Excel 文件 (*.xlsx)",
         )
@@ -1632,18 +1693,18 @@ class MainWindow(QMainWindow):
             return
         try:
             output = self.scan_service.export_pending_orders(path)
-            show_info(self, "导出完成", f"待处理订单已导出：\n{output}")
+            show_info(self, "导出完成", f"已标记订单已导出：\n{output}")
         except Exception as error:
             self.play_error_sound()
-            show_warning(self, "导出失败", f"待处理订单导出失败：{error}")
+            show_warning(self, "导出失败", f"已标记订单导出失败：{error}")
 
     def clear_scan_data(self):
         summary = self.scan_service.summary()
         message = (
             f"当前共有 {summary.get('wave_count', 0)} 个波次、"
             f"{summary.get('total_scans', 0)} 条扫码记录、"
-            f"{summary.get('pending_order_count', 0)} 个待处理订单。\n\n"
-            "清空后将删除软件保存的波次、确认进度、扫码记录和待处理标记。\n"
+            f"{summary.get('pending_order_count', 0)} 个已标记订单。\n\n"
+            "清空后将删除软件保存的波次、确认进度、扫码记录和订单标记。\n"
             "此操作不会删除电脑上的原始 Excel 文件，是否继续？"
         )
         answer = QMessageBox.question(
@@ -1802,10 +1863,14 @@ class MainWindow(QMainWindow):
             result_text = "未开始"
             subtitle = "请点击开始验单。" if loaded else "请先新增 Excel 波次。"
             visual = ("ready", "未开始", subtitle)
-        elif order_status == "pending":
-            result_text = f"待处理：{pending_reason}" if pending_reason else "待处理"
+        elif order_status == "marked_incomplete":
+            result_text = f"已标记：{pending_reason}" if pending_reason else "已标记"
             reason_text = f"：{pending_reason}" if pending_reason else ""
-            visual = ("paused", "待处理", f"当前订单不可放行{reason_text}。")
+            visual = ("paused", "已标记", f"当前订单仍可继续确认{reason_text}。")
+        elif order_status == "marked_release_ready":
+            result_text = f"已标记可放行：{pending_reason}" if pending_reason else "已标记可放行"
+            reason_text = f"：{pending_reason}" if pending_reason else ""
+            visual = ("pass", "已标记可放行", f"当前订单已全部确认{reason_text}。")
         elif order_status == "release_ready":
             result_text = "当前订单可放行"
             visual = ("pass", "可放行", "当前订单已全部确认。")

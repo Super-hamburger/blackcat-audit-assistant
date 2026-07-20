@@ -126,6 +126,50 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertEqual(selected["summary"]["current_wave_id"], second_wave_id)
         self.assertEqual([item["sku"] for item in selected["items"]], ["SKU-B"])
 
+    def test_blank_order_cells_continue_the_previous_order_sku_details(self):
+        source_path = self.create_excel("continued-order.xlsx", [
+            ["SO-CONTINUED", "SKU-A", 1, "商品 A"],
+            [None, "SKU-B", 1, "商品 B"],
+            [None, "SKU-C", 1, "商品 C"],
+        ])
+        service = self.create_service()
+
+        summary = service.load_excel(source_path)
+        service.start()
+        selected = service.scan("SO-CONTINUED")
+
+        self.assertEqual(summary["order_count"], 1)
+        self.assertEqual(summary["item_count"], 3)
+        self.assertEqual(
+            [item["sku"] for item in selected["items"]],
+            ["SKU-A", "SKU-B", "SKU-C"],
+        )
+
+    def test_blank_order_cell_sku_details_restore_and_remain_confirmable(self):
+        source_path = self.create_excel("continued-order-restore.xlsx", [
+            ["SO-CONTINUED-RESTORE", "SKU-A", 1, "商品 A"],
+            [None, "SKU-B", 1, "商品 B"],
+            [None, "SKU-C", 1, "商品 C"],
+        ])
+        service = self.create_service()
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-CONTINUED-RESTORE")
+        service.confirm_current_item("SKU-A")
+
+        restored = self.create_service()
+        self.assertTrue(restored.loaded)
+        self.assertEqual(restored.summary()["item_count"], 3)
+        restored.start()
+        selected = restored.scan("SO-CONTINUED-RESTORE")
+
+        self.assertEqual(
+            [(item["sku"], item["scanned"]) for item in selected["items"]],
+            [("SKU-A", 1), ("SKU-B", 0), ("SKU-C", 0)],
+        )
+        self.assertFalse(restored.confirm_current_item("SKU-B")["release_ready"])
+        self.assertTrue(restored.confirm_current_item("SKU-C")["release_ready"])
+
     def test_same_file_imported_twice_has_unique_default_wave_names_and_choices(self):
         source_path = self.create_excel("same.xlsx", [["SO-101", "SKU-A", 1, "商品 A"]])
         service = self.create_service()
@@ -157,7 +201,7 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
             [1, 1],
         )
 
-    def test_manual_confirmation_then_pending_excludes_direct_release(self):
+    def test_manual_confirmation_then_marking_remains_release_eligible(self):
         source_path = self.create_excel("manual.xlsx", [["SO-200", "SKU-M", 1, "商品 M"]])
         service = self.create_service()
         service.load_excel(source_path)
@@ -168,10 +212,12 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         pending = service.mark_current_order_pending("SKU 被遮挡")
 
         self.assertEqual(confirmed["status"], "matched")
-        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(pending["status"], "marked_release_ready")
+        self.assertTrue(pending["release_ready"])
         self.assertEqual(service.pending_orders()[0]["reason"], "SKU 被遮挡")
         self.assertEqual(service.pending_orders()[0]["sku_progress"], "1/1")
-        self.assertEqual(service.summary()["direct_release_order_count"], 0)
+        self.assertEqual(service.pending_orders()[0]["release_status"], "可放行")
+        self.assertEqual(service.summary()["direct_release_order_count"], 1)
         self.assertEqual(service.summary()["pending_order_count"], 1)
 
     def test_state_restores_confirmations_and_clear_preserves_source_excel(self):
@@ -231,8 +277,9 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         workbook = load_workbook(output, read_only=True, data_only=True)
         rows = list(workbook.active.iter_rows(values_only=True))
         workbook.close()
-        self.assertEqual(rows[0], ("波次", "出库单号", "原因", "标记时间", "SKU 进度"))
+        self.assertEqual(rows[0], ("波次", "出库单号", "原因", "标记时间", "SKU 进度", "放行状态"))
         self.assertEqual(rows[1][0:3], ("待处理波次", "SO-600", "无 SKU"))
+        self.assertEqual(rows[1][5], "待确认")
 
     def test_persist_error_keeps_imported_wave_in_memory(self):
         source_path = self.create_excel("persist-error.xlsx", [["SO-700", "SKU-E", 1, "商品 E"]])
@@ -266,7 +313,6 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertIn("state file locked", result["message"])
         after = service.summary()
         for key in (
-            "waves",
             "wave_count",
             "current_wave_id",
             "current_order_key",
@@ -277,6 +323,9 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
             "recent_logs",
         ):
             self.assertEqual(after[key], before[key], key)
+        self.assertEqual(after["waves"][0]["wave_id"], before["waves"][0]["wave_id"])
+        self.assertEqual(after["waves"][0]["matched_count"], before["waves"][0]["matched_count"])
+        self.assertEqual(after["waves"][0]["pending_order_count"], before["waves"][0]["pending_order_count"])
         self.assertTrue(self.state_path.exists())
         self.assertTrue(self.safety_lock_path.exists())
         self.assertEqual(after["direct_release_order_count"], 0)
@@ -507,7 +556,7 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertFalse(restored.loaded)
         self.assertIn("恢复失败", restored.summary()["last_persist_error"])
 
-    def test_pending_order_stays_blocked_after_restart_and_reselection(self):
+    def test_marked_order_stays_confirmable_after_restart_and_reselection(self):
         source_path = self.create_excel("pending-restart.xlsx", [["SO-1130", "SKU-A", 1, "商品 A"]])
         service = self.create_service()
         service.load_excel(source_path)
@@ -519,11 +568,11 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         restored.start()
         selected = restored.scan("SO-1130")
 
-        self.assertEqual(selected["status"], "pending")
+        self.assertEqual(selected["status"], "marked_incomplete")
         self.assertFalse(selected["release_ready"])
-        self.assertIn("待处理", selected["message"])
+        self.assertIn("已标记", selected["message"])
         self.assertIn("SKU 被遮挡", selected["message"])
-        self.assertEqual(selected["summary"]["current_order_status"], "pending")
+        self.assertEqual(selected["summary"]["current_order_status"], "marked_incomplete")
         self.assertEqual(selected["summary"]["current_order_pending_reason"], "SKU 被遮挡")
 
     def test_invalid_pending_record_fails_closed_without_deleting_source_files(self):
@@ -789,19 +838,48 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
 
         self.assertFalse(recovered["persist_failed"])
         self.assertEqual(recovered["summary"]["pending_order_count"], 1)
-        self.assertEqual(recovered["summary"]["direct_release_order_count"], 0)
+        self.assertEqual(recovered["summary"]["direct_release_order_count"], 1)
         self.assertFalse(self.safety_lock_path.exists())
 
         final_restart = self.create_service()
         final_summary = final_restart.summary()
         self.assertFalse(final_summary["persist_failed"])
         self.assertEqual(final_summary["pending_order_count"], 1)
-        self.assertEqual(final_summary["direct_release_order_count"], 0)
+        self.assertEqual(final_summary["direct_release_order_count"], 1)
         final_restart.start()
         selected = final_restart.scan("SO-PENDING-SAVE")
-        self.assertEqual(selected["status"], "pending")
-        self.assertFalse(selected["release_ready"])
+        self.assertEqual(selected["status"], "marked_release_ready")
+        self.assertTrue(selected["release_ready"])
         self.assertIn("SKU 被遮挡", selected["message"])
+
+    def test_confirmation_failure_with_sku_named_marking_action_stays_untrusted(self):
+        source_path = self.create_excel(
+            "confirmation-action-name.xlsx",
+            [["SO-ACTION-NAME", "标记订单", 1, "安全锁商品"]],
+        )
+        state_store = ToggleFailingSaveStateStore(self.state_path)
+        service = ScanCheckService(state_store=state_store)
+        service.load_excel(source_path)
+        service.start()
+        service.scan("SO-ACTION-NAME")
+        state_store.fail_saves = True
+
+        failed = service.confirm_current_item("标记订单")
+
+        self.assertTrue(failed["persist_failed"])
+        lock_payload = json.loads(self.safety_lock_path.read_text(encoding="utf-8"))
+        self.assertIsNot(
+            lock_payload["state_snapshot"].get("_safety_retry_allowed_when_release_eligible"),
+            True,
+        )
+
+        restarted = ScanCheckService(
+            state_store=ToggleFailingSaveStateStore(self.state_path)
+        )
+        recovered = restarted.retry_persist_state()
+
+        self.assertTrue(recovered["persist_failed"])
+        self.assertIn("无法可信恢复", recovered["message"])
 
     def test_locked_mutations_do_not_change_or_write_an_old_incomplete_snapshot(self):
         source_path = self.create_excel(
@@ -1183,7 +1261,7 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertIn("仍有 1 件待确认", result["message"])
         self.assertNotIn("可以放行", result["message"])
 
-    def test_pending_order_confirmation_never_reports_release(self):
+    def test_marked_order_can_release_after_all_skus_are_confirmed(self):
         source_path = self.create_excel("pending-confirm.xlsx", [
             ["SO-1500", "SKU-A", 1, "商品 A"],
             ["SO-1500", "SKU-B", 1, "商品 B"],
@@ -1197,10 +1275,12 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         marked = service.mark_current_order_pending("SKU 被遮挡")
         confirmed = service.confirm_current_item("SKU-B")
 
-        self.assertIn("已标记待处理，不可放行", marked["message"])
-        self.assertFalse(confirmed["release_ready"])
-        self.assertIn("已标记待处理，不可放行", confirmed["message"])
-        self.assertNotIn("可以放行", confirmed["message"])
+        self.assertIn("已标记", marked["message"])
+        self.assertTrue(confirmed["release_ready"])
+        self.assertIn("SKU 被遮挡", confirmed["message"])
+        self.assertIn("可以放行", confirmed["message"])
+        self.assertEqual(confirmed["summary"]["pending_order_count"], 1)
+        self.assertEqual(confirmed["summary"]["direct_release_order_count"], 1)
 
     def test_manual_confirmation_is_blocked_while_paused_and_recovers_after_resume(self):
         source_path = self.create_excel("paused-confirm.xlsx", [["SO-1600", "SKU-A", 1, "商品 A"]])

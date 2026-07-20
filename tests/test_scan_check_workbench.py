@@ -184,6 +184,37 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
         button.click()
         self.assertEqual(window.scan_service.confirmed_skus, ["SKU-A"])
 
+    def test_scanning_order_renders_all_confirmable_skus_from_continued_rows(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "continued-order.xlsx", [
+                ["SO-CONTINUED", "SKU-A", 1, "商品 A"],
+                [None, "SKU-B", 1, "商品 B"],
+                [None, "SKU-C", 1, "商品 C"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(source_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.play_scan_success_sound = lambda: None
+            window.play_scan_error_sound = lambda: None
+            window.play_click_sound = lambda: None
+
+            window.scan_input.setText("SO-CONTINUED")
+            window.handle_scan_input()
+
+            self.assertEqual(window.scan_detail_table.rowCount(), 3)
+            self.assertEqual(
+                [window.scan_detail_table.item(row, 1).text() for row in range(3)],
+                ["SKU-A", "SKU-B", "SKU-C"],
+            )
+            self.assertTrue(all(
+                window.scan_detail_table.cellWidget(row, 6).isEnabled()
+                and window.scan_detail_table.cellWidget(row, 6).text() == "确认 1 件"
+                for row in range(3)
+            ))
+
     def test_duplicate_order_opens_wave_chooser_before_item_render(self):
         window = self.make_window()
         result = {
@@ -267,7 +298,7 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
 
         self.assertEqual(
             window.scan_wave_selector.itemText(1),
-            "早班（总订单 5｜可放行 2｜待处理 1｜待确认 2）",
+            "早班（总订单 5｜可放行 2｜已标记 1｜待确认 2）",
         )
 
     def test_exception_metric_is_named_scan_block_count(self):
@@ -389,14 +420,37 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
 
         self.assertTrue(window.scan_detail_table.cellWidget(0, 6).isEnabled())
 
-    def test_pending_table_has_five_required_columns(self):
+    def test_marked_order_table_has_required_columns(self):
         window = self.make_window()
 
-        self.assertEqual(window.scan_pending_table.columnCount(), 5)
+        self.assertEqual(window.scan_pending_table.columnCount(), 6)
         self.assertEqual(
-            [window.scan_pending_table.horizontalHeaderItem(index).text() for index in range(5)],
-            ["波次", "出库单号", "原因", "时间", "SKU 进度"],
+            [window.scan_pending_table.horizontalHeaderItem(index).text() for index in range(6)],
+            ["波次", "出库单号", "原因", "时间", "SKU 进度", "放行状态"],
         )
+
+    def test_marked_order_table_filters_by_reason_and_uses_reason_color(self):
+        window = self.make_window()
+        window.scan_service.pending_orders = lambda: [
+            {
+                "wave_name": "第一波", "order_number": "SO-MAIL",
+                "reason": "改发投函", "marked_at": "2026-07-20 10:00:00",
+                "sku_progress": "1/1",
+            },
+            {
+                "wave_name": "第一波", "order_number": "SO-COVERED",
+                "reason": "SKU 被遮挡", "marked_at": "2026-07-20 10:01:00",
+                "sku_progress": "0/1",
+            },
+        ]
+
+        window.scan_marked_reason_filter.setCurrentText("SKU 被遮挡")
+        window.refresh_scan_pending_table()
+
+        self.assertEqual(window.scan_pending_table.rowCount(), 1)
+        reason_item = window.scan_pending_table.item(0, 2)
+        self.assertEqual(reason_item.text(), "SKU 被遮挡")
+        self.assertEqual(reason_item.background().color().name(), "#7c3aed")
 
     def test_restored_data_enables_start_without_showing_active_status(self):
         summary = {
@@ -499,7 +553,7 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             self.assertEqual(window.scan_gate_status.text(), "不可放行")
             self.assertIn("重复单号", window.scan_gate_sub.text())
 
-    def test_pending_order_remains_non_release_after_wave_switch_and_restart(self):
+    def test_marked_order_keeps_confirmation_buttons_after_wave_switch_and_restart(self):
         with tempfile.TemporaryDirectory() as root:
             source_path = self.create_excel(root, "pending.xlsx", [
                 ["SO-PENDING", "SKU-A", 1, "商品 A"],
@@ -519,12 +573,13 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             window = self.make_window_with_service(restored)
             window.apply_scan_result(result)
 
-            self.assertEqual(result["status"], "pending")
+            self.assertEqual(result["status"], "marked_incomplete")
             self.assertFalse(result["release_ready"])
-            self.assertEqual(window.scan_gate_status.text(), "待处理")
-            self.assertIn("不可放行", window.scan_gate_sub.text())
+            self.assertEqual(window.scan_gate_status.text(), "已标记")
+            self.assertIn("仍可继续确认", window.scan_gate_sub.text())
             self.assertIn("SKU 被遮挡", window.scan_gate_sub.text())
-            self.assertNotEqual(window.scan_gate_icon.text(), "✓")
+            self.assertEqual(window.scan_detail_table.rowCount(), 1)
+            self.assertTrue(window.scan_detail_table.cellWidget(0, 6).isEnabled())
 
     def test_invalid_pending_restore_stays_blocked_through_window_actions(self):
         with tempfile.TemporaryDirectory() as root:
@@ -722,9 +777,9 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             final_window.apply_scan_result(final_restart.scan("SO-PENDING-LOCK"))
             self.assertFalse(final_restart.summary()["persist_failed"])
             self.assertEqual(final_restart.summary()["pending_order_count"], 1)
-            self.assertEqual(final_restart.summary()["direct_release_order_count"], 0)
-            self.assertEqual(final_window.scan_gate_status.text(), "待处理")
-            self.assertNotEqual(final_window.scan_gate_icon.text(), "✓")
+            self.assertEqual(final_restart.summary()["direct_release_order_count"], 1)
+            self.assertEqual(final_window.scan_gate_status.text(), "已标记可放行")
+            self.assertEqual(final_window.scan_gate_icon.text(), "✓")
 
     def test_lock_only_restart_keeps_clear_button_available_for_recovery(self):
         with tempfile.TemporaryDirectory() as root:

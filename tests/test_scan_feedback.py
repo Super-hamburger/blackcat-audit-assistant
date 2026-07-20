@@ -276,16 +276,16 @@ class ScanFeedbackTest(unittest.TestCase):
         self.assertEqual(result_text, "未开始")
         self.assertEqual(visual, ("ready", "未开始", "请点击开始验单。"))
 
-    def test_feedback_reset_keeps_pending_order_blocked_with_reason(self):
+    def test_feedback_reset_keeps_marked_order_confirmable_with_reason(self):
         result_text, visual = self.reset_visual({
             "loaded": True, "active": True, "paused": False,
-            "current_order": "SO-2", "current_order_status": "pending",
+            "current_order": "SO-2", "current_order_status": "marked_incomplete",
             "current_order_pending_reason": "SKU 被遮挡",
         })
 
-        self.assertEqual(result_text, "待处理：SKU 被遮挡")
-        self.assertEqual(visual[0:2], ("paused", "待处理"))
-        self.assertIn("不可放行", visual[2])
+        self.assertEqual(result_text, "已标记：SKU 被遮挡")
+        self.assertEqual(visual[0:2], ("paused", "已标记"))
+        self.assertIn("仍可继续确认", visual[2])
         self.assertIn("SKU 被遮挡", visual[2])
 
     def test_feedback_reset_only_shows_pending_confirmation_for_incomplete_order(self):

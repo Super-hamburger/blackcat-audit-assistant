@@ -14,6 +14,9 @@ PENDING_REASONS = ("改发投函", "改发宅急便", "无 SKU", "SKU 被遮挡"
 STATE_SCHEMA_VERSION = 1
 STATE_KEY_SEPARATOR = "\u001f"
 PERSISTENCE_LOCKED_MESSAGE = "保存失败，请先重试保存或清空数据。"
+SAFETY_RETRY_ALLOWED_WHEN_RELEASE_ELIGIBLE_KEY = (
+    "_safety_retry_allowed_when_release_eligible"
+)
 PERSISTENCE_EXCEPTIONS = (
     OSError,
     UnicodeError,
@@ -184,8 +187,12 @@ class ScanCheckService:
         data_rows = rows[header_index + 1 :]
         source_column_count = max([len(source_headers), *(len(row) for row in data_rows)])
         source_headers.extend([None] * (source_column_count - len(source_headers)))
+        continued_order = ""
         for row_offset, row in enumerate(data_rows, start=header_index + 2):
-            order = display_value(self._cell(row, columns["order"]))
+            explicit_order = display_value(self._cell(row, columns["order"]))
+            if explicit_order:
+                continued_order = explicit_order
+            order = explicit_order or continued_order
             sku = display_value(self._cell(row, columns["sku"]))
             if not order or not sku:
                 continue
@@ -387,9 +394,12 @@ class ScanCheckService:
             marked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         )
         self.pending_order_records[self._pending_key(wave.wave_id, self.current_order)] = record
-        self._append_log(order["order_number"], "", f"标记待处理：{reason}")
-        self._persist(f"标记待处理：{reason}")
-        return self._state("pending", f"已标记待处理，不可放行：{reason}。")
+        self._append_log(order["order_number"], "", f"标记订单：{reason}")
+        self._persist(
+            f"标记订单：{reason}",
+            retry_allowed_when_release_eligible=True,
+        )
+        return self._marked_order_state(wave, self.current_order, reason)
 
     def pending_orders(self):
         records = sorted(
@@ -408,6 +418,7 @@ class ScanCheckService:
                 "reason": record.reason,
                 "marked_at": record.marked_at,
                 "sku_progress": self._order_progress(order),
+                "release_status": "可放行" if self._order_is_complete(order) else "待确认",
             })
         return result
 
@@ -421,8 +432,8 @@ class ScanCheckService:
 
         workbook = Workbook()
         sheet = workbook.active
-        sheet.title = "待处理订单"
-        sheet.append(["波次", "出库单号", "原因", "标记时间", "SKU 进度"])
+        sheet.title = "已标记订单"
+        sheet.append(["波次", "出库单号", "原因", "标记时间", "SKU 进度", "放行状态"])
         for record in self.pending_orders():
             sheet.append([
                 record["wave_name"],
@@ -430,6 +441,7 @@ class ScanCheckService:
                 record["reason"],
                 record["marked_at"],
                 record["sku_progress"],
+                record["release_status"],
             ])
         workbook.save(output)
         workbook.close()
@@ -611,10 +623,19 @@ class ScanCheckService:
             max(order_item.quantity - order_item.scanned, 0)
             for order_item in order["items"].values()
         )
-        is_pending = self._pending_key(wave.wave_id, self.current_order) in self.pending_order_records
-        if is_pending:
-            status = "pending"
-            message = "已标记待处理，不可放行。"
+        pending_record = self.pending_order_records.get(
+            self._pending_key(wave.wave_id, self.current_order)
+        )
+        if pending_record:
+            if remaining_count:
+                status = "marked_incomplete"
+                message = (
+                    f"{action}，已标记：{pending_record.reason}，"
+                    f"仍有 {remaining_count} 件待确认。"
+                )
+            else:
+                status = "marked_release_ready"
+                message = f"{action}，已标记：{pending_record.reason}，可以放行。"
         elif remaining_count:
             status = "matched"
             message = f"{action}，仍有 {remaining_count} 件待确认。"
@@ -625,7 +646,7 @@ class ScanCheckService:
         if result.get("persist_failed"):
             return result
         result["result"] = "pass"
-        result["release_ready"] = not is_pending and remaining_count == 0
+        result["release_ready"] = remaining_count == 0
         return result
 
     def _select_order(self, wave_id, order_key):
@@ -641,12 +662,7 @@ class ScanCheckService:
         self._persist(f"选择出库单：{wave.orders[order_key]['order_number']}")
         pending_record = self.pending_order_records.get(self._pending_key(wave_id, order_key))
         if pending_record:
-            result = self._state(
-                "pending",
-                f"该出库单已标记待处理，不可放行：{pending_record.reason}。",
-            )
-            result["release_ready"] = False
-            return result
+            return self._marked_order_state(wave, order_key, pending_record.reason)
         return self._state("order_selected", "已选中出库单。")
 
     def _state(self, status, message, sku_key=None, wave_choices=None):
@@ -730,15 +746,18 @@ class ScanCheckService:
     def _wave_summary(self, wave):
         pending_order_count = 0
         completed_order_count = 0
+        release_ready_order_count = 0
         for order_key, order in wave.orders.items():
-            if self._pending_key(wave.wave_id, order_key) in self.pending_order_records:
+            is_marked = self._pending_key(wave.wave_id, order_key) in self.pending_order_records
+            if is_marked:
                 pending_order_count += 1
-                continue
             if (
                 not self.persist_failed
-                and all(item.scanned >= item.quantity for item in order["items"].values())
+                and self._order_is_complete(order)
             ):
-                completed_order_count += 1
+                release_ready_order_count += 1
+                if not is_marked:
+                    completed_order_count += 1
         incomplete_order_count = max(
             len(wave.orders) - completed_order_count - pending_order_count,
             0,
@@ -751,6 +770,7 @@ class ScanCheckService:
             "imported_at": wave.imported_at,
             "order_count": len(wave.orders),
             "completed_order_count": completed_order_count,
+            "release_ready_order_count": release_ready_order_count,
             "pending_order_count": pending_order_count,
             "incomplete_order_count": incomplete_order_count,
             "matched_count": matched_count,
@@ -767,9 +787,11 @@ class ScanCheckService:
             self._pending_key(wave.wave_id, self.current_order)
         )
         if pending_record:
-            return "pending", pending_record.reason
+            if self._order_is_complete(wave.orders[self.current_order]):
+                return "marked_release_ready", pending_record.reason
+            return "marked_incomplete", pending_record.reason
         order = wave.orders[self.current_order]
-        if all(item.scanned >= item.quantity for item in order["items"].values()):
+        if self._order_is_complete(order):
             return "release_ready", ""
         return "incomplete", ""
 
@@ -778,6 +800,34 @@ class ScanCheckService:
             return "0/0"
         items = order["items"].values()
         return f"{sum(item.scanned for item in items)}/{sum(item.quantity for item in items)}"
+
+    def _order_is_complete(self, order):
+        return bool(order) and all(
+            item.scanned >= item.quantity for item in order["items"].values()
+        )
+
+    def _marked_order_state(self, wave, order_key, reason):
+        order = wave.orders[order_key]
+        if self._order_is_complete(order):
+            result = self._state(
+                "marked_release_ready",
+                f"已标记：{reason}。SKU 已全部确认，可以放行。",
+            )
+            if not result.get("persist_failed"):
+                result["result"] = "pass"
+                result["release_ready"] = True
+            return result
+
+        remaining_count = sum(
+            max(item.quantity - item.scanned, 0)
+            for item in order["items"].values()
+        )
+        result = self._state(
+            "marked_incomplete",
+            f"已标记：{reason}。仍可继续确认，尚有 {remaining_count} 件待确认。",
+        )
+        result["release_ready"] = False
+        return result
 
     def _direct_release_order_count(self):
         if self.persist_failed:
@@ -788,9 +838,7 @@ class ScanCheckService:
         release_eligible = set()
         for wave in self.waves.values():
             for order_key, order in wave.orders.items():
-                if self._pending_key(wave.wave_id, order_key) in self.pending_order_records:
-                    continue
-                if all(item.scanned >= item.quantity for item in order["items"].values()):
+                if self._order_is_complete(order):
                     release_eligible.add((wave.wave_id, order_key))
         return release_eligible
 
@@ -804,7 +852,12 @@ class ScanCheckService:
         result["message"] = PERSISTENCE_LOCKED_MESSAGE
         return result
 
-    def _persist(self, action="更新验单状态", allow_unlock=False):
+    def _persist(
+        self,
+        action="更新验单状态",
+        allow_unlock=False,
+        retry_allowed_when_release_eligible=False,
+    ):
         if self.persist_failed and not allow_unlock:
             return False
         if self.persist_failed and not self._safety_snapshot_trusted:
@@ -822,7 +875,13 @@ class ScanCheckService:
         try:
             self.state_store.save(state_snapshot)
         except PERSISTENCE_EXCEPTIONS as error:
-            self._set_persist_failure(f"本机验单状态保存失败（{action}）：{error}")
+            self._set_persist_failure(
+                f"本机验单状态保存失败（{action}）：{error}",
+                state_snapshot=state_snapshot,
+                retry_allowed_when_release_eligible=(
+                    retry_allowed_when_release_eligible
+                ),
+            )
             return False
 
         if self.persist_failed and allow_unlock:
@@ -840,7 +899,13 @@ class ScanCheckService:
         self._safety_snapshot_trusted = False
         return True
 
-    def _set_persist_failure(self, reason, state_snapshot=None, force_untrusted=False):
+    def _set_persist_failure(
+        self,
+        reason,
+        state_snapshot=None,
+        force_untrusted=False,
+        retry_allowed_when_release_eligible=False,
+    ):
         snapshot_trusted = not (
             self.persist_failed and not self._safety_snapshot_trusted
         ) and not force_untrusted
@@ -852,9 +917,15 @@ class ScanCheckService:
         self.persist_failed = True
         self._safety_snapshot_trusted = snapshot_trusted
         try:
-            snapshot = state_snapshot if state_snapshot is not None else self._serialize_state()
-            if not isinstance(snapshot, dict):
+            if state_snapshot is not None and not isinstance(state_snapshot, dict):
                 raise TypeError("安全锁状态快照必须是对象")
+            snapshot = (
+                dict(state_snapshot)
+                if state_snapshot is not None
+                else self._serialize_state()
+            )
+            if retry_allowed_when_release_eligible:
+                snapshot[SAFETY_RETRY_ALLOWED_WHEN_RELEASE_ELIGIBLE_KEY] = True
         except PERSISTENCE_EXCEPTIONS as error:
             snapshot = {}
             snapshot_trusted = False
@@ -894,7 +965,15 @@ class ScanCheckService:
         reason = str(payload.get("reason", "") or "未知保存失败")
         created_at = str(payload.get("created_at", "") or "未知时间")
         snapshot_trusted = bool(payload.get("snapshot_trusted"))
-        if not self._restore_state_payload(payload.get("state_snapshot", {})):
+        raw_snapshot = payload.get("state_snapshot", {})
+        retry_allowed_when_release_eligible = (
+            isinstance(raw_snapshot, dict)
+            and raw_snapshot.get(SAFETY_RETRY_ALLOWED_WHEN_RELEASE_ELIGIBLE_KEY) is True
+        )
+        state_snapshot = dict(raw_snapshot) if isinstance(raw_snapshot, dict) else raw_snapshot
+        if isinstance(state_snapshot, dict):
+            state_snapshot.pop(SAFETY_RETRY_ALLOWED_WHEN_RELEASE_ELIGIBLE_KEY, None)
+        if not self._restore_state_payload(state_snapshot):
             self.persist_failed = True
             self.last_persist_error = (
                 "本机验单不可放行安全锁快照恢复失败：数据结构不可信；"
@@ -907,7 +986,11 @@ class ScanCheckService:
         self.persist_failed = True
         self._persist_failure_reason = reason
         self._safety_snapshot_trusted = (
-            snapshot_trusted and not contains_release_eligible_orders
+            snapshot_trusted
+            and (
+                not contains_release_eligible_orders
+                or retry_allowed_when_release_eligible
+            )
         )
         self.last_persist_error = (
             "本机验单状态保存失败：检测到跨重启不可放行安全锁。"
@@ -915,7 +998,7 @@ class ScanCheckService:
         )
         if not snapshot_trusted:
             self.last_persist_error += " 安全锁快照已标记为不可信，禁止重试覆盖旧主状态。"
-        elif contains_release_eligible_orders:
+        elif contains_release_eligible_orders and not retry_allowed_when_release_eligible:
             self.last_persist_error += (
                 " 安全锁快照包含可直接放行订单，无法排除后续阻断状态未写入；"
                 "已按不可信快照继续阻断，禁止重试覆盖。"
@@ -1170,9 +1253,13 @@ class ScanCheckService:
             for order_key, order in orders.items()
             for sku_key in order["items"]
         }
+        continued_order = ""
         for index, row in enumerate(eligible_rows):
+            explicit_order = display_value(self._cell(row, source_columns["order"]))
+            if explicit_order:
+                continued_order = explicit_order
             source_key = (
-                normalize_code(display_value(self._cell(row, source_columns["order"]))),
+                normalize_code(explicit_order or continued_order),
                 normalize_code(display_value(self._cell(row, source_columns["sku"]))),
             )
             if source_key not in expected_item_keys:
