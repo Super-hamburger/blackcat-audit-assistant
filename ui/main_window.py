@@ -1411,11 +1411,13 @@ class MainWindow(QMainWindow):
         self.apply_scan_result(result)
         self.scan_input.setFocus()
 
-    def confirm_scan_item(self, sku):
+    def confirm_scan_item(self, sku, *, play_success_sound=False):
         result = self.scan_service.confirm_current_item(sku)
         self.apply_scan_result(result)
         self.refresh_scan_pending_table()
         if result.get("result") == "pass" and result.get("release_ready"):
+            if play_success_sound:
+                self.play_scan_success_sound()
             marked_reason = str(
                 result.get("summary", {}).get("current_order_pending_reason", "") or ""
             )
@@ -1440,7 +1442,7 @@ class MainWindow(QMainWindow):
     def confirm_current_hero_sku(self):
         sku = getattr(self, "_scan_hero_confirm_sku", "")
         if sku and self.scan_current_sku.isEnabled():
-            self.confirm_scan_item(sku)
+            self.confirm_scan_item(sku, play_success_sound=True)
 
     def mark_scan_order_pending(self):
         reason = self.scan_pending_reason.currentText()

@@ -241,6 +241,48 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             self.assertEqual(window.scan_detail_table.item(0, 4).text(), "1")
             self.assertFalse(window.scan_current_sku.isEnabled())
 
+    def test_hero_confirmation_plays_success_sound_when_order_is_release_ready(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "hero-success-sound.xlsx", [
+                ["SO-SOUND", "SKU-SOUND", 1, "提示音商品"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(source_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.sound_enabled.setChecked(True)
+            with patch.object(window.sound_engine, "play") as play:
+                window.scan_input.setText("SO-SOUND")
+                window.handle_scan_input()
+                play.reset_mock()
+
+                window.scan_current_sku.click()
+
+                play.assert_called_once_with(window.sound_path("scan_success.wav"))
+
+    def test_hero_confirmation_respects_disabled_sound_setting(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "hero-muted-sound.xlsx", [
+                ["SO-MUTED", "SKU-MUTED", 1, "静音商品"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(source_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.sound_enabled.setChecked(False)
+            with patch.object(window.sound_engine, "play") as play:
+                window.scan_input.setText("SO-MUTED")
+                window.handle_scan_input()
+                play.reset_mock()
+
+                window.scan_current_sku.click()
+
+                play.assert_not_called()
+
     def test_hero_confirmation_returns_focus_and_accepts_the_next_order(self):
         with tempfile.TemporaryDirectory() as root:
             source_path = self.create_excel(root, "next-order-after-hero.xlsx", [
