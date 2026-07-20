@@ -13,6 +13,7 @@ from modules.scan_check.state_store import ScanCheckStateStore
 PENDING_REASONS = ("改发投函", "改发宅急便", "无 SKU", "SKU 被遮挡")
 STATE_SCHEMA_VERSION = 1
 STATE_KEY_SEPARATOR = "\u001f"
+PERSISTENCE_LOCKED_MESSAGE = "保存失败，请先重试保存或清空数据。"
 PERSISTENCE_EXCEPTIONS = (
     OSError,
     UnicodeError,
@@ -152,6 +153,10 @@ class ScanCheckService:
         return wave.matched_row_indexes if wave else set()
 
     def load_excel(self, path, wave_name=None):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
+
         from openpyxl import load_workbook
 
         source = Path(path)
@@ -255,6 +260,9 @@ class ScanCheckService:
         return self.summary()
 
     def start(self):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
         if not self.loaded:
             return self._state("error", "请先导入 Excel。")
         self.active = True
@@ -264,6 +272,9 @@ class ScanCheckService:
         return self._state("started", "验单中，请扫描出库单号或 SKU。")
 
     def pause(self):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
         if not self.loaded:
             return self._state("error", "请先导入 Excel。")
         self.paused = not self.paused
@@ -273,6 +284,9 @@ class ScanCheckService:
         return self._state("resumed", "已继续扫码验单。")
 
     def scan(self, raw_code):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
         code = normalize_code(raw_code)
         shown_code = str(raw_code or "").strip()
         if not self.loaded:
@@ -302,6 +316,9 @@ class ScanCheckService:
         return self._confirm_item(code, shown_code, count_scan=True)
 
     def select_wave_for_current_order(self, wave_id):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
         if not self._selection_order_key or wave_id not in self._selection_wave_ids:
             result = self._state("error", "所选波次不在当前出库单的候选范围内。")
             result["result"] = "block"
@@ -309,6 +326,9 @@ class ScanCheckService:
         return self._select_order(wave_id, self._selection_order_key)
 
     def select_wave(self, wave_id):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
         wave = self.waves.get(wave_id)
         if not wave:
             result = self._state("error", "所选波次不存在。")
@@ -321,6 +341,9 @@ class ScanCheckService:
         return self._state("wave_selected", f"已切换波次：{wave.name}。")
 
     def cancel_wave_selection(self):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
         self.current_wave_id = ""
         self.current_order = ""
         self._clear_wave_selection()
@@ -328,6 +351,9 @@ class ScanCheckService:
         return self._state("wave_selection_cancelled", "重复单号：请先选择正确波次。")
 
     def confirm_current_item(self, sku):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
         shown_sku = str(sku or "").strip()
         if not self.loaded:
             return self._fail(shown_sku, "", "未导入 Excel", count_scan=False)
@@ -338,6 +364,9 @@ class ScanCheckService:
         return self._confirm_item(normalize_code(sku), shown_sku, count_scan=False)
 
     def mark_current_order_pending(self, reason):
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
         if reason not in PENDING_REASONS:
             result = self._state("error", "待处理原因无效。")
             result["result"] = "block"
@@ -768,31 +797,26 @@ class ScanCheckService:
     def _pending_key(self, wave_id, order_key):
         return f"{wave_id}{STATE_KEY_SEPARATOR}{order_key}"
 
+    def _blocked_persist_mutation(self):
+        if not self.persist_failed:
+            return None
+        result = self._state("persist_failed", PERSISTENCE_LOCKED_MESSAGE)
+        result["message"] = PERSISTENCE_LOCKED_MESSAGE
+        return result
+
     def _persist(self, action="更新验单状态", allow_unlock=False):
+        if self.persist_failed and not allow_unlock:
+            return False
         if self.persist_failed and not self._safety_snapshot_trusted:
             return False
 
-        state_snapshot = self._serialize_state()
-        if self.persist_failed and not allow_unlock:
-            try:
-                self.state_store.save_safety_lock(
-                    self._persist_failure_reason or self.last_persist_error,
-                    state_snapshot,
-                    snapshot_trusted=True,
-                )
-            except PERSISTENCE_EXCEPTIONS as error:
-                self.last_persist_error = (
-                    f"{self.last_persist_error.rstrip('。')}；"
-                    f"不可放行安全锁快照更新失败：{error}。"
-                )
-                return False
-            try:
-                self.state_store.save(state_snapshot)
-            except PERSISTENCE_EXCEPTIONS as error:
-                self._set_persist_failure(
-                    f"本机验单状态保存失败（{action}）：{error}",
-                    state_snapshot=state_snapshot,
-                )
+        try:
+            state_snapshot = self._serialize_state()
+        except PERSISTENCE_EXCEPTIONS as error:
+            self._set_persist_failure(
+                f"本机验单状态保存失败（{action}）：状态序列化失败：{error}",
+                force_untrusted=True,
+            )
             return False
 
         try:
@@ -816,10 +840,10 @@ class ScanCheckService:
         self._safety_snapshot_trusted = False
         return True
 
-    def _set_persist_failure(self, reason, state_snapshot=None):
+    def _set_persist_failure(self, reason, state_snapshot=None, force_untrusted=False):
         snapshot_trusted = not (
             self.persist_failed and not self._safety_snapshot_trusted
-        )
+        ) and not force_untrusted
         failure_reason = str(reason).strip().rstrip("。")
         if "不可放行" not in failure_reason:
             failure_reason += "，当前状态不可放行"
@@ -829,6 +853,18 @@ class ScanCheckService:
         self._safety_snapshot_trusted = snapshot_trusted
         try:
             snapshot = state_snapshot if state_snapshot is not None else self._serialize_state()
+            if not isinstance(snapshot, dict):
+                raise TypeError("安全锁状态快照必须是对象")
+        except PERSISTENCE_EXCEPTIONS as error:
+            snapshot = {}
+            snapshot_trusted = False
+            self._safety_snapshot_trusted = False
+            self.last_persist_error = (
+                f"{self.last_persist_error.rstrip('。')}；"
+                f"不可放行安全锁快照构造失败：{error}。"
+            )
+            self._persist_failure_reason = self.last_persist_error
+        try:
             self.state_store.save_safety_lock(
                 self.last_persist_error,
                 snapshot,
