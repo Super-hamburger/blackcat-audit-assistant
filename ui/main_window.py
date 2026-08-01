@@ -1331,20 +1331,33 @@ class MainWindow(QMainWindow):
         self.play_click_sound()
         start_date, end_date = self.scan_co_creation_date_range()
         try:
-            self.scan_co_creation_browser.open()
+            navigation = self.scan_co_creation_browser.open(
+                start_date=start_date,
+                end_date=end_date,
+            )
         except CoCreationPageReadError as error:
             self.play_error_sound()
             show_warning(self, "无法打开共创", str(error))
             return
         self.scan_status_badge.setText("● 等待读取共创订单")
         self.scan_current_result.setText("请在共创页面完成最近两天查询")
+        if navigation.reached_pending_shipping:
+            route_message = "已自动进入“待发货订单”页面"
+            if navigation.date_query_triggered:
+                route_message += "，并已设置最近两天后查询"
+            route_message += "。"
+        else:
+            route_message = (
+                "若刚完成登录，请再次点击“打开共创（最近2天）”；软件会自动尝试进入“待发货订单”。"
+            )
         show_info(
             self,
             "共创订单已打开（只读）",
-            "请在新打开的 Edge 窗口中手动登录，并确认页面为“待发货订单”。\n\n"
-            f"日期范围请设为：{start_date.isoformat()} 至 {end_date.isoformat()}。\n"
-            "请由您自行点击查询；不要勾选、导出或修改订单。确认订单表已显示后，"
-            "回到软件点击“读取当前共创页”。",
+            "请在新打开的 Edge 窗口中手动登录。\n\n"
+            f"{route_message}\n"
+            f"日期范围为：{start_date.isoformat()} 至 {end_date.isoformat()}。\n"
+            "软件只会点击菜单“待发货订单”和查询按钮；不会勾选、导出或修改订单。"
+            "确认订单表已显示后，回到软件点击“读取当前共创页”。",
         )
 
     def read_scan_co_creation_page(self):
@@ -1382,9 +1395,11 @@ class MainWindow(QMainWindow):
         )
         imported_order_count = current_wave.get("order_count", 0)
         excluded_order_count = current_wave.get("excluded_order_count", 0)
+        page_count = getattr(self.scan_co_creation_browser, "last_read_page_count", 0)
+        page_text = f"已读取 {page_count} 页；" if isinstance(page_count, int) and page_count else ""
         self.scan_status_badge.setText("● 共创单件波次已读取")
         self.scan_current_result.setText(
-            f"共创已读取：{imported_order_count} 个单件订单；已排除 {excluded_order_count} 个。"
+            f"共创{page_text}{imported_order_count} 个单件订单；已排除 {excluded_order_count} 个。"
         )
         self.scan_success_time.setText("读取时间  " + time.strftime("%H:%M:%S"))
         self.set_scan_status_visual("ready", "未开始", "点击开始验单后，先扫描出库单号。")
@@ -1393,7 +1408,7 @@ class MainWindow(QMainWindow):
         show_info(
             self,
             "共创订单读取完成",
-            f"已建立本机验单波次：{imported_order_count} 个单件待发货订单。\n"
+            f"{page_text}已建立本机验单波次：{imported_order_count} 个单件待发货订单。\n"
             f"已安全排除 {excluded_order_count} 个多件、非待发货、数量异常或字段不完整订单。\n\n"
             "网站端未执行任何写入操作。",
         )
