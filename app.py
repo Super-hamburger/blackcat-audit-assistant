@@ -61,6 +61,27 @@ def run_self_test(output_path=None):
         record("import openpyxl", False, error)
 
     try:
+        import playwright  # noqa: F401
+        from datetime import date
+        from modules.scan_check.co_creation_browser import (
+            CoCreationPageSnapshot,
+            select_recent_two_day_records,
+        )
+
+        snapshot = CoCreationPageSnapshot.from_payload({
+            "visible_dates": ["2026-07-31", "2026-08-01"],
+            "records": [{"出库单号": "390699098392", "SKU": "SELFTEST"}],
+        })
+        records = select_recent_two_day_records(
+            [snapshot], date(2026, 7, 31), date(2026, 8, 1)
+        )
+        record(
+            "validate Co-creation read-only scan source",
+            records == [{"出库单号": "390699098392", "SKU": "SELFTEST"}],
+        )
+    except Exception as error:
+        record("validate Co-creation read-only scan source", False, error)
+
         import core.file_safe  # noqa: F401
         import core.utils.file_safe  # noqa: F401
         record("import core file safety modules", True)

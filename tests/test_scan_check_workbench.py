@@ -185,6 +185,36 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
         button.click()
         self.assertEqual(window.scan_service.confirmed_skus, ["SKU-A"])
 
+    def test_reading_co_creation_creates_a_single_item_wave_without_browser_writes(self):
+        with tempfile.TemporaryDirectory() as root:
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            window = self.make_window_with_service(service)
+            browser = MagicMock()
+            browser.read_recent_two_days.return_value = [
+                {"出库单号": "390699098392", "SKU": "SKU-ONE", "数量": 1, "状态": "待发货"},
+                {"出库单号": "390699098393", "SKU": "SKU-TWO", "数量": 2, "状态": "待发货"},
+            ]
+            window.scan_co_creation_browser = browser
+            window.play_click_sound = lambda: None
+            window.play_error_sound = lambda: None
+            window.sound_engine.play_import = lambda: None
+
+            with patch("ui.main_window.show_info"):
+                window.read_scan_co_creation_page()
+
+            browser.read_recent_two_days.assert_called_once()
+            self.assertFalse(browser.method_calls and any(
+                call[0] in {"click", "fill", "download", "export", "update"}
+                for call in browser.method_calls
+            ))
+            summary = service.summary()
+            self.assertEqual(summary["order_count"], 1)
+            self.assertEqual(summary["waves"][0]["source_kind"], "co_creation")
+            self.assertEqual(summary["waves"][0]["excluded_order_count"], 1)
+            self.assertEqual(window.scan_status_badge.text(), "● 共创单件波次已读取")
+
     def test_scanning_order_renders_all_confirmable_skus_from_continued_rows(self):
         with tempfile.TemporaryDirectory() as root:
             source_path = self.create_excel(root, "continued-order.xlsx", [
@@ -510,7 +540,7 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
     def test_initial_scan_gate_does_not_show_release_state(self):
         window = self.make_window()
 
-        self.assertEqual(window.scan_status_badge.text(), "● 等待导入 Excel")
+        self.assertEqual(window.scan_status_badge.text(), "● 等待读取共创或导入 Excel")
         self.assertEqual(window.scan_gate_status.text(), "未开始")
         self.assertNotIn("放行", window.scan_gate_status.text())
 

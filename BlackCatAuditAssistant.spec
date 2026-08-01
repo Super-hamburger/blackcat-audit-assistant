@@ -19,7 +19,7 @@ version_path = project / "version.json"
 if version_path.exists():
     datas.append((str(version_path), "."))
 
-for package in ["fitz", "pymupdf", "openpyxl"]:
+for package in ["fitz", "pymupdf", "openpyxl", "playwright"]:
     datas += collect_data_files(package)
 
 binaries = []
@@ -27,7 +27,7 @@ for package in ["fitz", "pymupdf"]:
     binaries += collect_dynamic_libs(package)
 
 hiddenimports = []
-for package in ["core", "modules", "fitz", "pymupdf", "openpyxl"]:
+for package in ["core", "modules", "fitz", "pymupdf", "openpyxl", "playwright"]:
     hiddenimports += collect_submodules(package)
 
 a = Analysis(

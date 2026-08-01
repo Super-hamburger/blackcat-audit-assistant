@@ -3,3 +3,4 @@ openpyxl
 pymupdf
 pillow
 pyinstaller
+playwright

@@ -2,11 +2,15 @@ from collections import deque
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from core.modules.module_contract import ModuleResult
+from modules.scan_check.co_creation_source import (
+    SOURCE_HEADERS as CO_CREATION_SOURCE_HEADERS,
+    filter_single_item_pending_orders,
+)
 from modules.scan_check.state_store import ScanCheckStateStore
 
 
@@ -79,6 +83,8 @@ class ScanWave:
     eligible_rows: list
     pending_row_indexes_by_key: dict
     matched_row_indexes: set
+    source_kind: str = "excel"
+    excluded_orders: list = field(default_factory=list)
 
 
 @dataclass
@@ -266,12 +272,89 @@ class ScanCheckService:
         self._persist("新增 Excel 波次")
         return self.summary()
 
+    def load_co_creation_rows(self, records, *, start_date, end_date):
+        """Create a local scan wave from a read-only Co-creation page snapshot.
+
+        The source adapter may only supply rows already visible in the operator's
+        browser.  This service still applies the single-item rule itself so a
+        page change can never silently include multi-item orders.
+        """
+        blocked = self._blocked_persist_mutation()
+        if blocked:
+            return blocked
+        start = self._parse_source_date(start_date, "开始日期")
+        end = self._parse_source_date(end_date, "结束日期")
+        if start > end:
+            raise ValueError("共创读取的开始日期不能晚于结束日期。")
+
+        batch = filter_single_item_pending_orders(records)
+        if not batch.accepted_rows:
+            raise ValueError("共创最近两天没有可用的单件待发货订单。")
+
+        orders = {}
+        eligible_rows = []
+        pending_row_indexes_by_key = {}
+        for source_row in batch.accepted_rows:
+            order_key = normalize_code(source_row.order_number)
+            sku_key = normalize_code(source_row.sku)
+            if not order_key or not sku_key:
+                raise ValueError("共创读取到的单件订单缺少出库单号或 SKU。")
+            source_row_index = len(eligible_rows)
+            eligible_rows.append(source_row.to_source_row())
+            pending_row_indexes_by_key[(order_key, sku_key)] = deque([source_row_index])
+            orders[order_key] = {
+                "order_number": source_row.order_number,
+                "items": {
+                    sku_key: ScanItem(
+                        order_number=source_row.order_number,
+                        sku=source_row.sku,
+                        product_name=source_row.product_name,
+                        quantity=1,
+                        row_number=source_row.source_row_number,
+                    )
+                },
+                "row_numbers": [source_row.source_row_number],
+            }
+
+        imported_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        wave_token = uuid4().hex[:8]
+        date_label = f"{start.isoformat()} 至 {end.isoformat()}"
+        wave = ScanWave(
+            wave_id=f"{imported_at}-{wave_token}",
+            name=f"共创待发货订单（{date_label}）· {wave_token}",
+            source_path=f"共创网站（只读）· {date_label}",
+            imported_at=imported_at,
+            orders=orders,
+            source_headers=list(CO_CREATION_SOURCE_HEADERS),
+            eligible_rows=eligible_rows,
+            pending_row_indexes_by_key=pending_row_indexes_by_key,
+            matched_row_indexes=set(),
+            source_kind="co_creation",
+            excluded_orders=[dict(item) for item in batch.excluded_orders],
+        )
+        self.waves[wave.wave_id] = wave
+        self.current_wave_id = wave.wave_id
+        self.current_order = ""
+        self._clear_wave_selection()
+        self.active = False
+        self.paused = False
+        self._append_log("", "", f"已读取共创单件波次：{wave.name}")
+        self._persist("读取共创待发货订单")
+        return self.summary()
+
+    @staticmethod
+    def _parse_source_date(value, label):
+        try:
+            return date.fromisoformat(str(value).strip())
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"共创读取的{label}无效。") from error
+
     def start(self):
         blocked = self._blocked_persist_mutation()
         if blocked:
             return blocked
         if not self.loaded:
-            return self._state("error", "请先导入 Excel。")
+            return self._state("error", "请先读取共创或导入 Excel。")
         self.active = True
         self.paused = False
         if not self.started_at:
@@ -283,7 +366,7 @@ class ScanCheckService:
         if blocked:
             return blocked
         if not self.loaded:
-            return self._state("error", "请先导入 Excel。")
+            return self._state("error", "请先读取共创或导入 Excel。")
         self.paused = not self.paused
         if self.paused:
             return self._state("paused", "已暂停扫码验单。")
@@ -297,7 +380,7 @@ class ScanCheckService:
         code = normalize_code(raw_code)
         shown_code = str(raw_code or "").strip()
         if not self.loaded:
-            return self._fail(shown_code, "", "未导入 Excel", count_scan=False)
+            return self._fail(shown_code, "", "未读取数据源", count_scan=False)
         if not self.active:
             return self._fail(shown_code, "", "请先点击开始验单", count_scan=False)
         if self.paused:
@@ -363,7 +446,7 @@ class ScanCheckService:
             return blocked
         shown_sku = str(sku or "").strip()
         if not self.loaded:
-            return self._fail(shown_sku, "", "未导入 Excel", count_scan=False)
+            return self._fail(shown_sku, "", "未读取数据源", count_scan=False)
         if not self.active:
             return self._fail(shown_sku, "", "请先点击开始验单", count_scan=False)
         if self.paused:
@@ -512,6 +595,7 @@ class ScanCheckService:
         )
         raw_matched_count = sum(len(wave.matched_row_indexes) for wave in self.waves.values())
         matchable_count = sum(len(wave.eligible_rows) for wave in self.waves.values())
+        excluded_order_count = sum(len(wave.excluded_orders) for wave in self.waves.values())
         matched_count = max(0, min(raw_matched_count, matchable_count))
         total_scans = max(int(self.total_scans), 0)
         passed = max(0, min(int(self.passed), total_scans))
@@ -543,6 +627,7 @@ class ScanCheckService:
             "matchable_count": matchable_count,
             "progress_percent": self.progress_percent(),
             "unmatched_row_count": matchable_count - matched_count,
+            "excluded_order_count": excluded_order_count,
             "direct_release_order_count": self._direct_release_order_count(),
             "pending_order_count": len(self.pending_order_records),
             "current_order_status": current_order_status,
@@ -737,6 +822,7 @@ class ScanCheckService:
             "wave_id": wave.wave_id,
             "name": wave.name,
             "source_path": wave.source_path,
+            "source_kind": wave.source_kind,
             "imported_at": wave.imported_at,
             "wave_number": wave_number,
             "order_count": len(wave.orders),
@@ -767,6 +853,7 @@ class ScanCheckService:
             "wave_id": wave.wave_id,
             "name": wave.name,
             "source_path": wave.source_path,
+            "source_kind": wave.source_kind,
             "imported_at": wave.imported_at,
             "order_count": len(wave.orders),
             "completed_order_count": completed_order_count,
@@ -775,6 +862,7 @@ class ScanCheckService:
             "incomplete_order_count": incomplete_order_count,
             "matched_count": matched_count,
             "matchable_count": len(wave.eligible_rows),
+            "excluded_order_count": len(wave.excluded_orders),
         }
 
     def _current_order_status(self):
@@ -1043,12 +1131,14 @@ class ScanCheckService:
             "wave_id": wave.wave_id,
             "name": wave.name,
             "source_path": wave.source_path,
+            "source_kind": wave.source_kind,
             "imported_at": wave.imported_at,
             "orders": orders,
             "source_headers": wave.source_headers,
             "eligible_rows": wave.eligible_rows,
             "pending_row_indexes_by_key": pending_indexes,
             "matched_row_indexes": sorted(wave.matched_row_indexes),
+            "excluded_orders": [dict(item) for item in wave.excluded_orders],
         }
 
     def _restore_state(self):
@@ -1159,6 +1249,21 @@ class ScanCheckService:
         imported_at = data.get("imported_at")
         if not all(isinstance(value, str) and value for value in (wave_id, name, source_path, imported_at)):
             raise ValueError("波次基础字段错误")
+        source_kind = data.get("source_kind", "excel")
+        if source_kind not in {"excel", "co_creation"}:
+            raise ValueError("波次来源类型错误")
+        raw_excluded_orders = data.get("excluded_orders", [])
+        if not isinstance(raw_excluded_orders, list):
+            raise ValueError("已排除订单结构错误")
+        excluded_orders = []
+        for item in raw_excluded_orders:
+            if not isinstance(item, dict):
+                raise ValueError("已排除订单不是对象")
+            order_number = item.get("order_number")
+            reason = item.get("reason")
+            if not isinstance(order_number, str) or not order_number or not isinstance(reason, str) or not reason:
+                raise ValueError("已排除订单字段错误")
+            excluded_orders.append({"order_number": order_number, "reason": reason})
 
         order_payloads = data.get("orders")
         eligible_row_payloads = data.get("eligible_rows", [])
@@ -1358,6 +1463,8 @@ class ScanCheckService:
             eligible_rows=eligible_rows,
             pending_row_indexes_by_key=pending_indexes,
             matched_row_indexes=set(matched_indexes),
+            source_kind=source_kind,
+            excluded_orders=excluded_orders,
         ), repaired
 
     def _restore_pending_order(self, data, restored_waves):

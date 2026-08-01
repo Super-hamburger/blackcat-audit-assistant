@@ -1,5 +1,6 @@
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 from core.path_manager import PathManager
 
@@ -30,6 +31,10 @@ from core.update_notification import UpdateCheckWorker, UpdateInstallWorker, Upd
 from ui.widgets.silent_dialog import show_info, show_warning
 from ui.widgets.update_dialog import UpdateConfirmDialog, UpdateProgressDialog
 from modules.scan_check.module import PENDING_REASONS, ScanCheckService
+from modules.scan_check.co_creation_browser import (
+    CoCreationBrowserSession,
+    CoCreationPageReadError,
+)
 
 
 APP_TITLE = "黑猫审单助手"
@@ -256,6 +261,7 @@ class MainWindow(QMainWindow):
         self.data_manager = DataManager(PathManager.data_dir())
         self.changelog_manager = ChangelogManager(self.app_dir / "data" / "changelog.json")
         self.scan_service = ScanCheckService()
+        self.scan_co_creation_browser = CoCreationBrowserSession()
         self.update_notification_state = UpdateNotificationState()
         self.latest_update_info = None
         self.update_check_thread = None
@@ -964,7 +970,13 @@ class MainWindow(QMainWindow):
         scan_hint.setObjectName("ScanMutedText")
         scan_header.addWidget(scan_hint)
         scan_header.addStretch()
-        import_btn = QPushButton("新增 Excel 波次")
+        co_creation_open_btn = QPushButton("打开共创（最近2天）")
+        co_creation_open_btn.setObjectName("SmallButton")
+        co_creation_open_btn.clicked.connect(self.open_scan_co_creation_browser)
+        co_creation_read_btn = QPushButton("读取当前共创页")
+        co_creation_read_btn.setObjectName("SmallButton")
+        co_creation_read_btn.clicked.connect(self.read_scan_co_creation_page)
+        import_btn = QPushButton("新增 Excel 波次（旧方式）")
         import_btn.setObjectName("SmallButton")
         import_btn.clicked.connect(self.choose_scan_excel)
         rule_btn = QPushButton("字段规则")
@@ -973,6 +985,8 @@ class MainWindow(QMainWindow):
         self.scan_status_badge = QLabel("● 扫码枪已连接")
         self.scan_status_badge.setObjectName("ScanStatusBadge")
         self.scan_status_badge.setAlignment(Qt.AlignCenter)
+        scan_header.addWidget(co_creation_open_btn)
+        scan_header.addWidget(co_creation_read_btn)
         scan_header.addWidget(import_btn)
         scan_header.addWidget(rule_btn)
         scan_header.addWidget(self.scan_status_badge)
@@ -1015,7 +1029,10 @@ class MainWindow(QMainWindow):
         self.scan_input.setPlaceholderText("▥   请扫描出库单号或 SKU")
         self.scan_input_controller = ScanInputController(self.scan_input, self.handle_scan_input)
         scan_card.layout().addWidget(self.scan_input)
-        hint = QLabel("将光标放在输入框内，使用扫码枪扫描。当前导入批次仅作本机扫码核对依据，请以实时扫码提示为准。")
+        hint = QLabel(
+            "共创默认读取今天和昨天的待发货订单，只接收单件、数量为 1 的纯数字出库单号。"
+            "读取后先扫出库单号，再扫 SKU；网站端只读，不会修改、勾选或导出订单。"
+        )
         hint.setObjectName("ScanMutedText")
         hint.setWordWrap(True)
         scan_card.layout().addWidget(hint)
@@ -1183,7 +1200,7 @@ class MainWindow(QMainWindow):
         gate_text = QVBoxLayout()
         self.scan_gate_status = QLabel("未开始")
         self.scan_gate_status.setObjectName("ScanGateStatus")
-        self.scan_gate_sub = QLabel("请先新增 Excel 波次")
+        self.scan_gate_sub = QLabel("请先读取共创或新增 Excel 波次")
         self.scan_gate_sub.setObjectName("ScanMutedText")
         gate_text.addWidget(self.scan_gate_status)
         gate_text.addWidget(self.scan_gate_sub)
@@ -1305,13 +1322,89 @@ class MainWindow(QMainWindow):
             self.play_error_sound()
             show_warning(self, "导入失败", str(error))
 
+    @staticmethod
+    def scan_co_creation_date_range():
+        end_date = date.today()
+        return end_date - timedelta(days=1), end_date
+
+    def open_scan_co_creation_browser(self):
+        self.play_click_sound()
+        start_date, end_date = self.scan_co_creation_date_range()
+        try:
+            self.scan_co_creation_browser.open()
+        except CoCreationPageReadError as error:
+            self.play_error_sound()
+            show_warning(self, "无法打开共创", str(error))
+            return
+        self.scan_status_badge.setText("● 等待读取共创订单")
+        self.scan_current_result.setText("请在共创页面完成最近两天查询")
+        show_info(
+            self,
+            "共创订单已打开（只读）",
+            "请在新打开的 Edge 窗口中手动登录，并确认页面为“待发货订单”。\n\n"
+            f"日期范围请设为：{start_date.isoformat()} 至 {end_date.isoformat()}。\n"
+            "请由您自行点击查询；不要勾选、导出或修改订单。确认订单表已显示后，"
+            "回到软件点击“读取当前共创页”。",
+        )
+
+    def read_scan_co_creation_page(self):
+        self.play_click_sound()
+        start_date, end_date = self.scan_co_creation_date_range()
+        try:
+            records = self.scan_co_creation_browser.read_recent_two_days(start_date, end_date)
+            summary = self.scan_service.load_co_creation_rows(
+                records,
+                start_date=start_date,
+                end_date=end_date,
+            )
+        except (CoCreationPageReadError, ValueError) as error:
+            self.play_error_sound()
+            show_warning(self, "读取共创订单失败", str(error))
+            self.scan_input.setFocus()
+            return
+
+        self.refresh_scan_workbench()
+        if summary.get("persist_failed"):
+            persist_error = str(
+                summary.get("last_persist_error")
+                or "本机验单状态保存失败，当前波次不可放行。"
+            )
+            self.play_error_sound()
+            show_warning(self, "保存失败", persist_error)
+            self.scan_input.setFocus()
+            return
+        current_wave = next(
+            (
+                wave for wave in summary.get("waves", [])
+                if wave.get("wave_id") == summary.get("current_wave_id")
+            ),
+            {},
+        )
+        imported_order_count = current_wave.get("order_count", 0)
+        excluded_order_count = current_wave.get("excluded_order_count", 0)
+        self.scan_status_badge.setText("● 共创单件波次已读取")
+        self.scan_current_result.setText(
+            f"共创已读取：{imported_order_count} 个单件订单；已排除 {excluded_order_count} 个。"
+        )
+        self.scan_success_time.setText("读取时间  " + time.strftime("%H:%M:%S"))
+        self.set_scan_status_visual("ready", "未开始", "点击开始验单后，先扫描出库单号。")
+        self.scan_input.setFocus()
+        self.sound_engine.play_import()
+        show_info(
+            self,
+            "共创订单读取完成",
+            f"已建立本机验单波次：{imported_order_count} 个单件待发货订单。\n"
+            f"已安全排除 {excluded_order_count} 个多件、非待发货、数量异常或字段不完整订单。\n\n"
+            "网站端未执行任何写入操作。",
+        )
+
     def start_scan_session(self):
         self.play_click_sound()
         result = self.scan_service.start()
         if result.get("status") == "error":
             self.apply_scan_result(result)
             self.play_error_sound()
-            show_warning(self, "提示", result.get("message", "请先导入 Excel。"))
+            show_warning(self, "提示", result.get("message", "请先读取共创或导入 Excel。"))
             return
         self.scan_status_badge.setText("● 验单中")
         self.scan_start_button.setEnabled(False)
@@ -1338,13 +1431,16 @@ class MainWindow(QMainWindow):
         summary = self.scan_service.summary()
         message = (
             "当前规则：先扫描出库单号，再扫描 SKU。\n"
+            "共创来源：手动登录后读取当前待发货订单列表；默认范围为今天和昨天。\n"
+            "共创只接收纯数字出库单号、单件、数量为 1、状态为待发货的订单。\n"
+            "网站端只读，不会自动勾选、导出、更新或回传订单。\n"
             "Excel 自动识别字段：出库单号、SKU、数量、商品名称。\n"
             "匹配方式：去除空格并忽略大小写。\n"
             "每次导入都会新增波次，不会清除既有波次。"
         )
         if summary.get("loaded"):
             message += (
-                f"\n\n当前 Excel：{Path(summary.get('source_path', '')).name}\n"
+                f"\n\n当前来源：{summary.get('source_path', '')}\n"
                 f"出库单：{summary.get('order_count', 0)} 个\n"
                 f"SKU：{summary.get('item_count', 0)} 个"
             )
@@ -1703,11 +1799,22 @@ class MainWindow(QMainWindow):
         elif active:
             self.scan_status_badge.setText("● 已暂停" if paused else "● 验单中")
         elif loaded:
-            self.scan_status_badge.setText(
-                "● 已恢复验单数据" if first_refresh else "● Excel 波次已新增"
+            current_wave = next(
+                (
+                    wave for wave in summary.get("waves", [])
+                    if wave.get("wave_id") == summary.get("current_wave_id")
+                ),
+                {},
             )
+            source_kind = current_wave.get("source_kind", "excel")
+            if first_refresh:
+                self.scan_status_badge.setText("● 已恢复验单数据")
+            elif source_kind == "co_creation":
+                self.scan_status_badge.setText("● 共创单件波次已读取")
+            else:
+                self.scan_status_badge.setText("● Excel 波次已新增")
         else:
-            self.scan_status_badge.setText("● 等待导入 Excel")
+            self.scan_status_badge.setText("● 等待读取共创或导入 Excel")
         if first_refresh or persist_failed:
             if persist_failed:
                 persist_error = restore_error or "本机验单状态保存失败，当前操作不可放行。"
@@ -1773,7 +1880,7 @@ class MainWindow(QMainWindow):
             f"{summary.get('total_scans', 0)} 条扫码记录、"
             f"{summary.get('pending_order_count', 0)} 个已标记订单。\n\n"
             "清空后将删除软件保存的波次、确认进度、扫码记录和订单标记。\n"
-            "此操作不会删除电脑上的原始 Excel 文件，是否继续？"
+            "此操作不会删除电脑上的原始 Excel 文件，也不会修改共创网站，是否继续？"
         )
         answer = QMessageBox.question(
             self,
@@ -1801,7 +1908,7 @@ class MainWindow(QMainWindow):
         self.scan_product_name.setText("商品名称：--")
         self.scan_current_result.setText("验单数据已清空")
         self.scan_success_time.setText("扫描时间  --")
-        self.set_scan_status_visual("ready", "未开始", "请先新增 Excel 波次。")
+        self.set_scan_status_visual("ready", "未开始", "请先读取共创或新增 Excel 波次。")
         self.scan_input.clear()
         self.scan_input.setFocus()
 
@@ -1929,7 +2036,7 @@ class MainWindow(QMainWindow):
             visual = ("paused", "已暂停", "当前已暂停，不可继续确认。")
         elif not active:
             result_text = "未开始"
-            subtitle = "请点击开始验单。" if loaded else "请先新增 Excel 波次。"
+            subtitle = "请点击开始验单。" if loaded else "请先读取共创或新增 Excel 波次。"
             visual = ("ready", "未开始", subtitle)
         elif order_status == "marked_incomplete":
             result_text = f"已标记：{pending_reason}" if pending_reason else "已标记"
@@ -4292,6 +4399,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self.save_settings()
         if self.force_quit:
+            self.scan_co_creation_browser.close()
             event.accept()
             return
 
@@ -4308,4 +4416,5 @@ class MainWindow(QMainWindow):
                 self.tray_notice_shown = True
             return
 
+        self.scan_co_creation_browser.close()
         event.accept()
