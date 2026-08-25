@@ -66,6 +66,58 @@ class LabelPrintingUiTest(unittest.TestCase):
             window.close()
             app.processEvents()
 
+    def test_page_exposes_separate_calibration_inputs_for_both_label_types(self):
+        app = self.application()
+        window = main_window.MainWindow()
+        try:
+            self.assertEqual(
+                set(window.label_print_adjustment_inputs),
+                {"投函", "宅急便"},
+            )
+            for horizontal, vertical, scale in window.label_print_adjustment_inputs.values():
+                self.assertEqual(horizontal.value(), 0.0)
+                self.assertEqual(vertical.value(), 0.0)
+                self.assertEqual(scale.value(), 100.0)
+        finally:
+            window.close()
+            app.processEvents()
+
+    def test_context_contains_current_calibration_for_each_label_type(self):
+        app = self.application()
+        window = main_window.MainWindow()
+        try:
+            window.label_pdf_input.setText(str(Path(__file__).resolve()))
+            toukan_horizontal, toukan_vertical, toukan_scale = (
+                window.label_print_adjustment_inputs["投函"]
+            )
+            takkyubin_horizontal, takkyubin_vertical, takkyubin_scale = (
+                window.label_print_adjustment_inputs["宅急便"]
+            )
+            toukan_horizontal.setValue(-2.5)
+            toukan_vertical.setValue(1.0)
+            toukan_scale.setValue(96.5)
+            takkyubin_horizontal.setValue(3.0)
+            takkyubin_vertical.setValue(-1.5)
+            takkyubin_scale.setValue(102.0)
+
+            context = window.get_label_printing_context()
+
+            self.assertEqual(context["print_adjustments"], {
+                "投函": {
+                    "offset_x_tenth_mm": -25,
+                    "offset_y_tenth_mm": 10,
+                    "scale_tenth_percent": 965,
+                },
+                "宅急便": {
+                    "offset_x_tenth_mm": 30,
+                    "offset_y_tenth_mm": -15,
+                    "scale_tenth_percent": 1020,
+                },
+            })
+        finally:
+            window.close()
+            app.processEvents()
+
     def test_pdf_only_page_has_no_excel_or_mode_controls(self):
         app = self.application()
         window = main_window.MainWindow()

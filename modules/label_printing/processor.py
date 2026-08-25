@@ -10,6 +10,11 @@ from uuid import uuid4
 
 import fitz
 
+from modules.label_printing.calibration import (
+    is_identity_adjustment,
+    normalize_label_print_adjustments,
+    placement_rect_values,
+)
 from modules.file_paste.converter import (
     MARKER_MAX_LENGTH,
     report_progress,
@@ -161,13 +166,20 @@ def _remove_created_files(paths):
 
 class PdfOnlyLabelPrintProcessor:
     def __init__(
-        self, pdf_paths, output_dir, scope="all", split_types=False, open_after=True,
+        self,
+        pdf_paths,
+        output_dir,
+        scope="all",
+        split_types=False,
+        open_after=True,
+        print_adjustments=None,
     ):
         self.pdf_paths = [Path(path) for path in pdf_paths]
         self.output_dir = Path(output_dir)
         self.scope = scope
         self.split_types = bool(split_types)
         self.open_after = bool(open_after)
+        self.print_adjustments = normalize_label_print_adjustments(print_adjustments)
 
     @staticmethod
     def _problem(pdf_path, page_index, reason, label_id=""):
@@ -252,6 +264,35 @@ class PdfOnlyLabelPrintProcessor:
                 raise LabelPrintingError(f"无法打开 PDF: {pdf_path.name}") from error
         return documents
 
+    def _append_page(self, output_document, source_document, label_page):
+        adjustment = self.print_adjustments[label_page.label_type]
+        if is_identity_adjustment(adjustment):
+            output_document.insert_pdf(
+                source_document,
+                from_page=label_page.page_index,
+                to_page=label_page.page_index,
+            )
+            return
+
+        source_page = source_document.load_page(label_page.page_index)
+        page_rect = source_page.rect
+        target_page = output_document.new_page(
+            width=page_rect.width,
+            height=page_rect.height,
+        )
+        left, top, width, height = placement_rect_values(
+            page_rect.width,
+            page_rect.height,
+            adjustment,
+        )
+        target_page.show_pdf_page(
+            fitz.Rect(left, top, left + width, top + height),
+            source_document,
+            label_page.page_index,
+            keep_proportion=True,
+            rotate=0,
+        )
+
     def run(self, progress_callback=None):
         task_dir = _task_output_dir(self.output_dir)
         documents = {}
@@ -286,10 +327,10 @@ class PdfOnlyLabelPrintProcessor:
                 output_document = fitz.open()
                 try:
                     for page in group_pages:
-                        output_document.insert_pdf(
+                        self._append_page(
+                            output_document,
                             documents[page.pdf_path],
-                            from_page=page.page_index,
-                            to_page=page.page_index,
+                            page,
                         )
                     created_paths.append(output_path)
                     output_document.save(output_path)

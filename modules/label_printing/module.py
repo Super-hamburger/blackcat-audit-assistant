@@ -29,6 +29,7 @@ def run(context):
         context.get("scope", "all"),
         bool(context.get("split_types", False)),
         bool(context.get("open_after", True)),
+        context.get("print_adjustments"),
     )
     result = processor.run(progress_callback=context.get("progress_callback"))
     return ModuleResult(ok=True, message="面单打印完成", data=result)

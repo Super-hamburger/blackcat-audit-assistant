@@ -21,11 +21,11 @@ class PdfOnlyLabelPrintingProcessorTest(unittest.TestCase):
         self.temp_dir.cleanup()
 
     @staticmethod
-    def make_pdf(path, page_texts):
+    def make_pdf(path, page_texts, width=595, height=842):
         document = fitz.open()
         try:
             for text in page_texts:
-                page = document.new_page()
+                page = document.new_page(width=width, height=height)
                 page.insert_text((72, 72), text)
             document.save(path)
         finally:
@@ -39,7 +39,14 @@ class PdfOnlyLabelPrintingProcessorTest(unittest.TestCase):
         finally:
             document.close()
 
-    def run_pdf_only(self, scope="all", split_types=False, open_after=False, output_dir=None):
+    def run_pdf_only(
+        self,
+        scope="all",
+        split_types=False,
+        open_after=False,
+        output_dir=None,
+        print_adjustments=None,
+    ):
         pdf_paths = [self.pdf_path]
         if self.second_pdf_path.exists():
             pdf_paths.append(self.second_pdf_path)
@@ -49,6 +56,7 @@ class PdfOnlyLabelPrintingProcessorTest(unittest.TestCase):
             scope=scope,
             split_types=split_types,
             open_after=open_after,
+            print_adjustments=print_adjustments,
         ).run()
 
     def test_pdf_only_processor_has_no_legacy_excel_processor_dependency(self):
@@ -77,6 +85,100 @@ class PdfOnlyLabelPrintingProcessorTest(unittest.TestCase):
             ),
             (3, 2, 2, 1),
         )
+
+    def test_pdf_only_applies_independent_calibration_to_each_label_type(self):
+        self.make_pdf(
+            self.pdf_path,
+            ["TOUKAN CALIBRATION-TOUHAN a123456789012a LP[1-1/12027]"],
+            width=440,
+            height=420,
+        )
+        self.make_pdf(
+            self.second_pdf_path,
+            ["CALIBRATION-TAKKYUBIN a123456789013a LP[2-1/12028]"],
+            width=480,
+            height=460,
+        )
+        adjustments = {
+            "投函": {
+                "offset_x_tenth_mm": 25,
+                "offset_y_tenth_mm": -15,
+                "scale_tenth_percent": 850,
+            },
+            "宅急便": {
+                "offset_x_tenth_mm": -10,
+                "offset_y_tenth_mm": 30,
+                "scale_tenth_percent": 1100,
+            },
+        }
+
+        result = self.run_pdf_only(print_adjustments=adjustments)
+
+        output_document = fitz.open(result["output_paths"][0])
+        touhan_document = fitz.open(self.pdf_path)
+        takkyubin_document = fitz.open(self.second_pdf_path)
+        try:
+            self.assertEqual(output_document.page_count, 2)
+            pages = (
+                (
+                    touhan_document[0],
+                    output_document[0],
+                    "CALIBRATION-TOUHAN",
+                    adjustments["投函"],
+                ),
+                (
+                    takkyubin_document[0],
+                    output_document[1],
+                    "CALIBRATION-TAKKYUBIN",
+                    adjustments["宅急便"],
+                ),
+            )
+            for source_page, output_page, marker, adjustment in pages:
+                with self.subTest(marker=marker):
+                    self.assertAlmostEqual(
+                        output_page.rect.width,
+                        source_page.rect.width,
+                    )
+                    self.assertAlmostEqual(
+                        output_page.rect.height,
+                        source_page.rect.height,
+                    )
+
+                    source_marker = source_page.search_for(marker)[0]
+                    output_marker = output_page.search_for(marker)[0]
+                    scale = adjustment["scale_tenth_percent"] / 1000
+                    expected_left = (
+                        (source_page.rect.width - source_page.rect.width * scale) / 2
+                        + adjustment["offset_x_tenth_mm"] * 72 / 254
+                    )
+                    expected_top = (
+                        (source_page.rect.height - source_page.rect.height * scale) / 2
+                        + adjustment["offset_y_tenth_mm"] * 72 / 254
+                    )
+                    self.assertAlmostEqual(
+                        output_marker.x0,
+                        expected_left + source_marker.x0 * scale,
+                        places=3,
+                    )
+                    self.assertAlmostEqual(
+                        output_marker.y0,
+                        expected_top + source_marker.y0 * scale,
+                        places=3,
+                    )
+                    self.assertAlmostEqual(
+                        output_marker.width,
+                        source_marker.width * scale,
+                        places=3,
+                    )
+                    self.assertAlmostEqual(
+                        output_marker.height,
+                        source_marker.height * scale,
+                        places=3,
+                    )
+        finally:
+            takkyubin_document.close()
+            touhan_document.close()
+            output_document.close()
 
     def test_pdf_only_malformed_marker_writes_no_pdf(self):
         self.make_pdf(self.pdf_path, ["LP[2-1/12027", "LP[3-1/12028]"])

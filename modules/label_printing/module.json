@@ -2,7 +2,7 @@
   "id": "label_printing",
   "name_key": "module.label_printing.name",
   "description_key": "module.label_printing.description",
-  "version": "5.0.1",
+  "version": "5.0.3",
   "enabled": true,
   "category": "business"
 }

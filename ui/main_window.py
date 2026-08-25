@@ -8,7 +8,7 @@ from PySide6.QtCore import QEvent, Qt, QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QLineEdit, QFileDialog, QCheckBox, QSpinBox, QTextEdit, QProgressBar,
+    QLineEdit, QFileDialog, QCheckBox, QSpinBox, QDoubleSpinBox, QTextEdit, QProgressBar,
     QFrame, QGridLayout, QStackedWidget, QScrollArea, QTableWidget,
     QTableWidgetItem, QHeaderView, QInputDialog, QDialog, QComboBox,
     QApplication, QMenu, QMessageBox, QSystemTrayIcon
@@ -35,10 +35,15 @@ from modules.scan_check.co_creation_browser import (
     CoCreationBrowserSession,
     CoCreationPageReadError,
 )
+from modules.label_printing.calibration import (
+    LABEL_TYPES,
+    normalize_label_print_adjustments,
+    serialize_label_print_adjustments,
+)
 
 
 APP_TITLE = "黑猫审单助手"
-APP_VERSION = "5.0.2"
+APP_VERSION = "5.0.3"
 APP_BRAND = "MADE IN チュウ ビョ"
 SCAN_AUTO_SUBMIT_DELAY_MS = 150
 SCAN_AUTO_SUBMIT_MIN_LENGTH = 4
@@ -920,7 +925,62 @@ class MainWindow(QMainWindow):
         progress_card.layout().addStretch()
         workspace.addWidget(progress_card, 2)
 
-        log_card = self.create_card("3. 面单打印日志")
+        calibration_card = self.create_card("3. 浏览器打印校准（生成前设置）")
+        calibration_hint = QLabel(
+            "生成的 PDF 会保留每一页原始纸张尺寸，并按面单类型分别套用校准。"
+            "横向左−／右+，纵向上−／下+；缩放以页面中心为基准。"
+            "浏览器打印时请选择“实际大小 / 100%”，不要再次缩放，否则偏移和缩放都会改变。"
+        )
+        calibration_hint.setObjectName("BodyText")
+        calibration_hint.setWordWrap(True)
+        calibration_card.layout().addWidget(calibration_hint)
+
+        calibration_grid = QGridLayout()
+        calibration_grid.setHorizontalSpacing(12)
+        calibration_grid.setVerticalSpacing(10)
+        headers = ("面单类型", "横向偏移（左−／右+）", "纵向偏移（上−／下+）", "缩放")
+        for column, header in enumerate(headers):
+            calibration_grid.addWidget(QLabel(header), 0, column)
+
+        default_adjustments = normalize_label_print_adjustments(None)
+        self.label_print_adjustment_inputs = {}
+        for row, label_type in enumerate(LABEL_TYPES, start=1):
+            adjustment = default_adjustments[label_type]
+            type_label = QLabel(label_type)
+            type_label.setObjectName("SectionLabel")
+            horizontal = QDoubleSpinBox()
+            horizontal.setRange(-20.0, 20.0)
+            horizontal.setDecimals(1)
+            horizontal.setSingleStep(0.1)
+            horizontal.setSuffix(" mm")
+            horizontal.setValue(adjustment.offset_x_tenth_mm / 10)
+            vertical = QDoubleSpinBox()
+            vertical.setRange(-20.0, 20.0)
+            vertical.setDecimals(1)
+            vertical.setSingleStep(0.1)
+            vertical.setSuffix(" mm")
+            vertical.setValue(adjustment.offset_y_tenth_mm / 10)
+            scale = QDoubleSpinBox()
+            scale.setRange(50.0, 150.0)
+            scale.setDecimals(1)
+            scale.setSingleStep(0.1)
+            scale.setSuffix(" %")
+            scale.setValue(adjustment.scale_tenth_percent / 10)
+            calibration_grid.addWidget(type_label, row, 0)
+            calibration_grid.addWidget(horizontal, row, 1)
+            calibration_grid.addWidget(vertical, row, 2)
+            calibration_grid.addWidget(scale, row, 3)
+            self.label_print_adjustment_inputs[label_type] = (horizontal, vertical, scale)
+        calibration_card.layout().addLayout(calibration_grid)
+
+        layout.addWidget(calibration_card)
+        self.label_printing_controls.extend([
+            control
+            for inputs in self.label_print_adjustment_inputs.values()
+            for control in inputs
+        ])
+
+        log_card = self.create_card("4. 面单打印日志")
         self.label_log_text = QTextEdit()
         self.label_log_text.setObjectName("LogText")
         self.label_log_text.setReadOnly(True)
@@ -2752,7 +2812,7 @@ class MainWindow(QMainWindow):
             font-weight: 800;
             color: #334155;
         }
-        QLineEdit, QSpinBox, QComboBox {
+        QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
             border: 1px solid #CBD5E1;
             border-radius: 8px;
             padding: 9px 12px;
@@ -2954,6 +3014,16 @@ class MainWindow(QMainWindow):
             self.label_output_dir_input.setText(path)
             self.add_label_log("INFO", f"已选择输出目录: {path}")
 
+    def get_label_print_adjustments(self):
+        raw_adjustments = {}
+        for label_type, (horizontal, vertical, scale) in self.label_print_adjustment_inputs.items():
+            raw_adjustments[label_type] = {
+                "offset_x_tenth_mm": round(horizontal.value() * 10),
+                "offset_y_tenth_mm": round(vertical.value() * 10),
+                "scale_tenth_percent": round(scale.value() * 10),
+            }
+        return normalize_label_print_adjustments(raw_adjustments)
+
     def get_label_printing_context(self):
         pdf_paths = [path for path in self.label_pdf_input.text().split("|") if path]
         if not pdf_paths:
@@ -2979,6 +3049,9 @@ class MainWindow(QMainWindow):
             "scope": self.label_scope_combo.currentData(),
             "split_types": bool(self.label_split_types_combo.currentData()),
             "open_after": self.label_open_after_checkbox.isChecked(),
+            "print_adjustments": serialize_label_print_adjustments(
+                self.get_label_print_adjustments()
+            ),
         }
 
     def start_label_printing(self):
