@@ -1,14 +1,15 @@
 {
-  "latest_version": "5.0.3",
-  "message": "正式版 5.0.3 已正式发布；远程清单在线时可自动更新。",
+  "latest_version": "5.0.4",
+  "message": "正式版 5.0.4 已正式发布；扫码验单去重、共创查询不限日期和文件粘贴双表核对现可通过自动更新使用。",
   "manifest_url": "https://super-hamburger.github.io/blackcat-audit-assistant/update_manifest.json",
-  "download_url": "https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v5.0.3/BlackCatAuditAssistant_Setup_5.0.3.zip",
-  "package_sha256": "48b81633ff86aca179087aaa18878ff603498d3b98260e478ced2e17c9a53d75",
+  "download_url": "https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v5.0.4/BlackCatAuditAssistant_Setup_5.0.4.zip",
+  "package_sha256": "774ed40846982439f23352bb73d6eb4f6b935bb334805f0906532fbd7bd8a3c9",
   "mandatory": false,
-  "published_at": "2026-08-25T18:44:54+09:00",
+  "published_at": "2026-08-30T02:40:28+09:00",
   "release_notes": [
-    "正式版 5.0.3：面单打印生成 PDF 时，可分别设置投函和宅急便的横向偏移、纵向偏移与缩放。",
-    "默认不偏移并保持 100% 大小；生成文件保留各页原始纸张尺寸，原始面单 PDF 不会被修改。",
-    "使用浏览器打印生成文件时，请选择实际大小 / 100%。"
+    "扫码验单导入 Excel 或读取共创网页时，自动忽略已经导入的出库单。",
+    "共创网页读取不再限制今天和昨天，也不会修改查询条件；软件完整读取当前查询结果的全部分页。",
+    "文件粘贴可一次框选一件代发表和黑猫辅助表，自动识别主副表并逐单合并正确的客服号码与货位信息。",
+    "两张表的数据量或订单集合不一致时停止生成，并导出未匹配数据明细。"
   ]
 }
