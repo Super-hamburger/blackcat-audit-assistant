@@ -1,6 +1,5 @@
 import sys
 import time
-from datetime import date, timedelta
 from pathlib import Path
 from core.path_manager import PathManager
 
@@ -43,7 +42,7 @@ from modules.label_printing.calibration import (
 
 
 APP_TITLE = "黑猫审单助手"
-APP_VERSION = "5.0.3"
+APP_VERSION = "5.0.4"
 APP_BRAND = "MADE IN チュウ ビョ"
 SCAN_AUTO_SUBMIT_DELAY_MS = 150
 SCAN_AUTO_SUBMIT_MIN_LENGTH = 4
@@ -94,10 +93,17 @@ def activate_keyboard_layout(layout):
 def file_paste_success_message(result):
     output_paths = result.get("output_paths", [])
     names = "\n".join(f"- {Path(path).name}" for path in output_paths)
+    phone_merge_count = int(result.get("phone_merge_count", 0) or 0)
+    phone_merge_line = (
+        f"\n逐单匹配客服号码：{phone_merge_count} 单"
+        if phone_merge_count
+        else ""
+    )
     return (
         "黑猫上传表生成完成。"
         f"\n识别格式：{result.get('source_type', '')}"
         f"\n生成行数：{result['row_count']}"
+        f"{phone_merge_line}"
         f"\n生成文件：{result.get('file_count', len(output_paths))} 份"
         f"\n输出文件夹：{result.get('output_dir', result.get('output_path', ''))}"
         f"\n黄色标记地址拆分：{result.get('split_count', 0)} 行"
@@ -301,6 +307,7 @@ class MainWindow(QMainWindow):
         self.auto_update_timer.timeout.connect(self.start_background_update_check)
 
         self.excel_source = ""
+        self.excel_sender_source = ""
         self.nav_buttons = []
         self.avatar_click_count = 0
         self.force_quit = False
@@ -640,7 +647,12 @@ class MainWindow(QMainWindow):
         layout = page.layout()
 
         intro = self.create_card("📋 文件粘贴工作台")
-        desc = QLabel("选择源 Excel，设置输出位置，然后生成黑猫上传表。支持一件代发 Excel 和黑猫新版 Excel。")
+        desc = QLabel(
+            "一件代发表作为主数据保留货位；同时选择对应的黑猫客服号码辅助表，"
+            "可在同一文件夹一次框选两份，选择顺序不限，软件会自动识别并逐单匹配。"
+            "两表数据量或订单集合不一致时会停止，并导出差异明细。"
+            "黑猫新版 Excel 仍可单独使用。"
+        )
         desc.setObjectName("BodyText")
         desc.setWordWrap(True)
         intro.layout().addWidget(desc)
@@ -651,18 +663,44 @@ class MainWindow(QMainWindow):
         layout.addLayout(workspace)
 
         input_card = self.create_card("1. 输入与输出")
-        input_card.layout().addLayout(self.section_label("源 Excel"))
+        input_card.layout().addLayout(self.section_label("一次选择（推荐）"))
+
+        multi_select_btn = QPushButton("📁  一次选择 Excel（可框选两份）")
+        multi_select_btn.setObjectName("ExcelButton")
+        multi_select_btn.clicked.connect(self.select_excel_files)
+        input_card.layout().addWidget(multi_select_btn)
+
+        input_card.layout().addLayout(self.section_label("主数据 Excel"))
 
         row = QHBoxLayout()
         row.setSpacing(10)
         self.excel_input = QLineEdit()
-        self.excel_input.setPlaceholderText("请选择一件代发或黑猫新版 Excel（.xlsx / .xlsm）")
-        choose_btn = QPushButton("📁  选择 Excel")
+        self.excel_input.setPlaceholderText("请选择一件代发表（含货位）或黑猫新版 Excel")
+        choose_btn = QPushButton("📁  选择主表")
         choose_btn.setObjectName("ToolButton")
         choose_btn.clicked.connect(self.select_upload_excel)
         row.addWidget(self.excel_input, 1)
         row.addWidget(choose_btn)
         input_card.layout().addLayout(row)
+
+        input_card.layout().addLayout(self.section_label("客服号码辅助 Excel（一件代发必选）"))
+
+        sender_row = QHBoxLayout()
+        sender_row.setSpacing(10)
+        self.excel_sender_input = QLineEdit()
+        self.excel_sender_input.setPlaceholderText(
+            "请选择对应的黑猫模板表（含内部ID和客服号码/T列）"
+        )
+        sender_btn = QPushButton("📁  选择辅助表")
+        sender_btn.setObjectName("ToolButton")
+        sender_btn.clicked.connect(self.select_sender_excel)
+        sender_clear_btn = QPushButton("清空")
+        sender_clear_btn.setObjectName("ToolButton")
+        sender_clear_btn.clicked.connect(self.clear_sender_excel)
+        sender_row.addWidget(self.excel_sender_input, 1)
+        sender_row.addWidget(sender_btn)
+        sender_row.addWidget(sender_clear_btn)
+        input_card.layout().addLayout(sender_row)
 
         input_card.layout().addLayout(self.section_label("输出位置"))
 
@@ -1030,10 +1068,10 @@ class MainWindow(QMainWindow):
         scan_hint.setObjectName("ScanMutedText")
         scan_header.addWidget(scan_hint)
         scan_header.addStretch()
-        co_creation_open_btn = QPushButton("打开共创（最近2天）")
+        co_creation_open_btn = QPushButton("打开共创待发货页")
         co_creation_open_btn.setObjectName("SmallButton")
         co_creation_open_btn.clicked.connect(self.open_scan_co_creation_browser)
-        co_creation_read_btn = QPushButton("读取当前共创页")
+        co_creation_read_btn = QPushButton("读取当前查询结果")
         co_creation_read_btn.setObjectName("SmallButton")
         co_creation_read_btn.clicked.connect(self.read_scan_co_creation_page)
         import_btn = QPushButton("新增 Excel 波次（旧方式）")
@@ -1090,8 +1128,8 @@ class MainWindow(QMainWindow):
         self.scan_input_controller = ScanInputController(self.scan_input, self.handle_scan_input)
         scan_card.layout().addWidget(self.scan_input)
         hint = QLabel(
-            "共创默认读取今天和昨天的待发货订单，只接收单件、数量为 1 的纯数字出库单号。"
-            "读取后先扫出库单号，再扫 SKU；网站端只读，不会修改、勾选或导出订单。"
+            "共创读取不限制日期，按网页当前查询结果完整读取全部分页；只接收单件、数量为 1 的纯数字出库单号。"
+            "读取后先扫出库单号，再扫 SKU；网站端只读，不会修改查询条件、订单或导出数据。"
         )
         hint.setObjectName("ScanMutedText")
         hint.setWordWrap(True)
@@ -1363,11 +1401,30 @@ class MainWindow(QMainWindow):
                 ),
                 {},
             )
-            imported_order_count = current_wave.get("order_count", 0)
-            imported_item_count = current_wave.get("matchable_count", 0)
+            import_result = summary.get("import_result", {})
+            imported_order_count = import_result.get(
+                "imported_order_count", current_wave.get("order_count", 0)
+            )
+            imported_row_count = import_result.get(
+                "imported_row_count", current_wave.get("matchable_count", 0)
+            )
+            duplicate_text = self.scan_duplicate_import_text(import_result)
+            if not import_result.get("wave_created", bool(current_wave)):
+                result_text = duplicate_text or "本次 Excel 没有可新增的验单数据"
+                self.scan_current_result.setText(result_text)
+                self.scan_success_time.setText("导入时间  " + time.strftime("%H:%M:%S"))
+                self.scan_input.setFocus()
+                self.sound_engine.play_import()
+                show_info(
+                    self,
+                    "导入完成",
+                    f"未新增 Excel 波次。{result_text}。",
+                )
+                return
             self.scan_status_badge.setText("● Excel 波次已新增")
             self.scan_current_result.setText(
-                f"已新增波次：{imported_order_count} 个出库单，{imported_item_count} 个 SKU"
+                f"已新增波次：{imported_order_count} 个出库单，{imported_row_count} 条可验数据"
+                + (f"；{duplicate_text}" if duplicate_text else "")
             )
             self.scan_success_time.setText("导入时间  " + time.strftime("%H:%M:%S"))
             self.set_scan_status_visual("ready", "未开始", "点击开始验单后，先扫描出库单号。")
@@ -1376,60 +1433,60 @@ class MainWindow(QMainWindow):
             show_info(
                 self,
                 "导入完成",
-                f"已新增 Excel 波次，包含 {imported_order_count} 个出库单，{imported_item_count} 个 SKU。",
+                f"已新增 Excel 波次，包含 {imported_order_count} 个出库单，"
+                f"{imported_row_count} 条可验数据。"
+                + (f"\n{duplicate_text}。" if duplicate_text else ""),
             )
         except Exception as error:
             self.play_error_sound()
             show_warning(self, "导入失败", str(error))
 
     @staticmethod
-    def scan_co_creation_date_range():
-        end_date = date.today()
-        return end_date - timedelta(days=1), end_date
+    def scan_duplicate_import_text(import_result):
+        duplicate_order_count = int(
+            import_result.get("ignored_duplicate_order_count", 0) or 0
+        )
+        duplicate_row_count = int(
+            import_result.get("ignored_duplicate_row_count", 0) or 0
+        )
+        if duplicate_order_count <= 0:
+            return ""
+        text = f"已自动忽略 {duplicate_order_count} 个已经导入的出库单"
+        if duplicate_row_count > duplicate_order_count:
+            text += f"（共 {duplicate_row_count} 条数据）"
+        return text
 
     def open_scan_co_creation_browser(self):
         self.play_click_sound()
-        start_date, end_date = self.scan_co_creation_date_range()
         try:
-            navigation = self.scan_co_creation_browser.open(
-                start_date=start_date,
-                end_date=end_date,
-            )
+            navigation = self.scan_co_creation_browser.open()
         except CoCreationPageReadError as error:
             self.play_error_sound()
             show_warning(self, "无法打开共创", str(error))
             return
         self.scan_status_badge.setText("● 等待读取共创订单")
-        self.scan_current_result.setText("请在共创页面完成最近两天查询")
+        self.scan_current_result.setText("请在共创页面完成所需查询，并回到第一页")
         if navigation.reached_pending_shipping:
-            route_message = "已自动进入“待发货订单”页面"
-            if navigation.date_query_triggered:
-                route_message += "，并已设置最近两天后查询"
-            route_message += "。"
+            route_message = "已自动进入“待发货订单”页面；当前查询条件未被修改。"
         else:
             route_message = (
-                "若刚完成登录，请再次点击“打开共创（最近2天）”；软件会自动尝试进入“待发货订单”。"
+                "若刚完成登录，请再次点击“打开共创待发货页”；软件会自动尝试进入“待发货订单”。"
             )
         show_info(
             self,
             "共创订单已打开（只读）",
             "请在新打开的 Edge 窗口中手动登录。\n\n"
             f"{route_message}\n"
-            f"日期范围为：{start_date.isoformat()} 至 {end_date.isoformat()}。\n"
-            "软件只会点击菜单“待发货订单”和查询按钮；不会勾选、导出或修改订单。"
-            "确认订单表已显示后，回到软件点击“读取当前共创页”。",
+            "日期范围不受软件限制；请在网页中自行设置所需日期和其他条件，再点击查询。\n"
+            "读取前请确认结果位于第一页。软件不会修改查询条件、勾选、导出或修改订单；"
+            "读取多页结果时只会点击“下一页”。确认订单表已显示后，回到软件点击“读取当前查询结果”。",
         )
 
     def read_scan_co_creation_page(self):
         self.play_click_sound()
-        start_date, end_date = self.scan_co_creation_date_range()
         try:
-            records = self.scan_co_creation_browser.read_recent_two_days(start_date, end_date)
-            summary = self.scan_service.load_co_creation_rows(
-                records,
-                start_date=start_date,
-                end_date=end_date,
-            )
+            records = self.scan_co_creation_browser.read_current_query()
+            summary = self.scan_service.load_co_creation_rows(records)
         except (CoCreationPageReadError, ValueError) as error:
             self.play_error_sound()
             show_warning(self, "读取共创订单失败", str(error))
@@ -1453,13 +1510,38 @@ class MainWindow(QMainWindow):
             ),
             {},
         )
-        imported_order_count = current_wave.get("order_count", 0)
-        excluded_order_count = current_wave.get("excluded_order_count", 0)
+        import_result = summary.get("import_result", {})
+        imported_order_count = import_result.get(
+            "imported_order_count", current_wave.get("order_count", 0)
+        )
+        excluded_order_count = import_result.get(
+            "excluded_order_count", current_wave.get("excluded_order_count", 0)
+        )
+        duplicate_text = self.scan_duplicate_import_text(import_result)
         page_count = getattr(self.scan_co_creation_browser, "last_read_page_count", 0)
         page_text = f"已读取 {page_count} 页；" if isinstance(page_count, int) and page_count else ""
+        if not import_result.get("wave_created", bool(current_wave)):
+            result_text = duplicate_text or "本次共创页面没有可新增的验单订单"
+            self.scan_current_result.setText(
+                f"共创{page_text}{result_text}；按规则排除 {excluded_order_count} 个。"
+            )
+            self.scan_success_time.setText("读取时间  " + time.strftime("%H:%M:%S"))
+            self.scan_input.setFocus()
+            self.sound_engine.play_import()
+            show_info(
+                self,
+                "共创订单读取完成",
+                f"{page_text}未建立新的本机验单波次。\n"
+                f"{result_text}。\n"
+                f"已安全排除 {excluded_order_count} 个多件、非待发货、数量异常或字段不完整订单。\n\n"
+                "网站端未执行任何写入操作。",
+            )
+            return
         self.scan_status_badge.setText("● 共创单件波次已读取")
         self.scan_current_result.setText(
-            f"共创{page_text}{imported_order_count} 个单件订单；已排除 {excluded_order_count} 个。"
+            f"共创{page_text}新增 {imported_order_count} 个单件订单；"
+            + (f"{duplicate_text}；" if duplicate_text else "")
+            + f"已排除 {excluded_order_count} 个。"
         )
         self.scan_success_time.setText("读取时间  " + time.strftime("%H:%M:%S"))
         self.set_scan_status_visual("ready", "未开始", "点击开始验单后，先扫描出库单号。")
@@ -1469,8 +1551,9 @@ class MainWindow(QMainWindow):
             self,
             "共创订单读取完成",
             f"{page_text}已建立本机验单波次：{imported_order_count} 个单件待发货订单。\n"
-            f"已安全排除 {excluded_order_count} 个多件、非待发货、数量异常或字段不完整订单。\n\n"
-            "网站端未执行任何写入操作。",
+            + (f"{duplicate_text}。\n" if duplicate_text else "")
+            + f"已安全排除 {excluded_order_count} 个多件、非待发货、数量异常或字段不完整订单。\n\n"
+            + "网站端未执行任何写入操作。",
         )
 
     def start_scan_session(self):
@@ -1506,12 +1589,12 @@ class MainWindow(QMainWindow):
         summary = self.scan_service.summary()
         message = (
             "当前规则：先扫描出库单号，再扫描 SKU。\n"
-            "共创来源：手动登录后读取当前待发货订单列表；默认范围为今天和昨天。\n"
+            "共创来源：手动登录并查询后，读取当前待发货查询结果的全部分页；日期不限。\n"
             "共创只接收纯数字出库单号、单件、数量为 1、状态为待发货的订单。\n"
-            "网站端只读，不会自动勾选、导出、更新或回传订单。\n"
+            "网站端只读，不会修改查询条件、自动勾选、导出、更新或回传订单。\n"
             "Excel 自动识别字段：出库单号、SKU、数量、商品名称。\n"
             "匹配方式：去除空格并忽略大小写。\n"
-            "每次导入都会新增波次，不会清除既有波次。"
+            "每次导入只新增尚未导入的出库单；已经导入的出库单会自动忽略，既有波次不会清除。"
         )
         if summary.get("loaded"):
             message += (
@@ -3193,9 +3276,71 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "选择Excel", "", "Excel Files (*.xlsx *.xlsm)")
         if path:
             self.play_import_sound()
+            if self.excel_sender_input.text().strip():
+                self.clear_sender_excel(log_change=False)
+                self.add_excel_log("INFO", "已更换主数据 Excel，原客服号码辅助表已清空。")
             self.excel_source = path
             self.excel_input.setText(path)
-            self.add_excel_log("INFO", f"已选择Excel: {path}")
+            self.add_excel_log("INFO", f"已选择主数据 Excel: {path}")
+
+    def select_excel_files(self):
+        self.play_click_sound()
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择 Excel（可同时框选一件代发表和黑猫辅助表）",
+            "",
+            "Excel Files (*.xlsx *.xlsm)",
+        )
+        if not paths:
+            return
+
+        from modules.file_paste.converter import resolve_file_paste_sources
+
+        try:
+            selection = resolve_file_paste_sources(paths)
+        except Exception as error:
+            self.play_error_sound()
+            self.add_excel_log("ERROR", f"Excel 自动识别失败: {error}")
+            show_warning(self, "提示", str(error))
+            return
+
+        self.play_import_sound()
+        self.apply_file_paste_selection(selection)
+
+    def apply_file_paste_selection(self, selection):
+        source = str(selection.get("source_path") or "")
+        sender_source = str(selection.get("sender_source_path") or "")
+        self.excel_source = source
+        self.excel_sender_source = sender_source
+        self.excel_input.setText(source)
+        self.excel_sender_input.setText(sender_source)
+        if sender_source:
+            self.add_excel_log("INFO", "已自动识别一件代发主表和黑猫客服号码辅助表。")
+            self.add_excel_log("INFO", f"主数据 Excel: {source}")
+            self.add_excel_log("INFO", f"客服号码辅助 Excel: {sender_source}")
+        else:
+            self.add_excel_log("INFO", f"已自动识别黑猫新版 Excel: {source}")
+
+    def select_sender_excel(self):
+        self.play_click_sound()
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择客服号码辅助 Excel",
+            "",
+            "Excel Files (*.xlsx *.xlsm)",
+        )
+        if path:
+            self.play_import_sound()
+            self.excel_sender_source = path
+            self.excel_sender_input.setText(path)
+            self.add_excel_log("INFO", f"已选择客服号码辅助 Excel: {path}")
+
+    def clear_sender_excel(self, _checked=False, log_change=True):
+        had_value = self.excel_sender_input.text().strip()
+        self.excel_sender_source = ""
+        self.excel_sender_input.clear()
+        if had_value and log_change:
+            self.add_excel_log("INFO", "已清空客服号码辅助 Excel。")
 
     def select_excel_output_dir(self):
         self.play_click_sound()
@@ -3207,11 +3352,29 @@ class MainWindow(QMainWindow):
     def convert_upload_excel(self):
         self.play_click_sound()
         source = self.excel_input.text().strip()
-        if not source:
-            self.select_upload_excel()
+        sender_source = self.excel_sender_input.text().strip()
+        selected_paths = [path for path in (source, sender_source) if path]
+        if not selected_paths:
+            self.select_excel_files()
             source = self.excel_input.text().strip()
-            if not source:
+            sender_source = self.excel_sender_input.text().strip()
+            selected_paths = [path for path in (source, sender_source) if path]
+            if not selected_paths:
                 return
+
+        from modules.file_paste.converter import resolve_file_paste_sources
+
+        try:
+            selection = resolve_file_paste_sources(selected_paths)
+        except Exception as error:
+            self.play_error_sound()
+            self.add_excel_log("ERROR", f"Excel 自动识别失败: {error}")
+            show_warning(self, "提示", str(error))
+            return
+
+        self.apply_file_paste_selection(selection)
+        source = selection["source_path"]
+        sender_source = selection.get("sender_source_path")
 
         output_dir_text = self.excel_output_dir_input.text().strip()
         if output_dir_text:
@@ -3219,9 +3382,9 @@ class MainWindow(QMainWindow):
         else:
             output_dir = PathManager.output_dir() / "BlackCatUploadTable"
 
-        self.start_excel_conversion(source, output_dir)
+        self.start_excel_conversion(source, output_dir, sender_source)
 
-    def start_excel_conversion(self, source, output_dir):
+    def start_excel_conversion(self, source, output_dir, sender_source=None):
         from modules.file_paste.converter import ConversionControl
 
         if self.excel_conversion_thread and self.excel_conversion_thread.isRunning():
@@ -3236,6 +3399,7 @@ class MainWindow(QMainWindow):
 
         context = {
             "source_path": source,
+            "sender_source_path": sender_source,
             "output_dir": output_dir,
             "open_after": True,
             "conversion_control": self.excel_conversion_control,
@@ -3394,6 +3558,11 @@ class MainWindow(QMainWindow):
         self.add_excel_log("SUCCESS", f"黑猫上传表已生成至文件夹: {output_dir}")
         self.add_excel_log("INFO", f"识别格式: {result.get('source_type', '')}")
         self.add_excel_log("INFO", f"生成行数: {result['row_count']}")
+        if result.get("phone_merge_count"):
+            self.add_excel_log(
+                "INFO",
+                f"已按订单逐单匹配客服号码: {result['phone_merge_count']} 单",
+            )
         self.add_excel_log("INFO", f"生成文件: {result.get('file_count', len(output_paths))} 份")
         for output_path in output_paths:
             self.add_excel_log("INFO", f"文件: {Path(output_path).name}")
@@ -3404,9 +3573,13 @@ class MainWindow(QMainWindow):
         quantity_issue_orders = result.get("quantity_issue_orders", [])
         if quantity_issue_orders:
             self.add_excel_log("WARNING", "SKU数量待确认订单: " + ", ".join(quantity_issue_orders))
+        source_description = str(self.excel_input.text().strip())
+        sender_source = self.excel_sender_input.text().strip()
+        if sender_source:
+            source_description += f" | 客服号码辅助表: {sender_source}"
         self.data_manager.add_record({
             "type": "文件粘贴",
-            "source": str(self.excel_input.text().strip()),
+            "source": source_description,
             "output": str(output_dir),
             "total": result["row_count"],
             "success": result["row_count"],

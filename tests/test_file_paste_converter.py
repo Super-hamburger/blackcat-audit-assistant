@@ -16,11 +16,21 @@ from modules.file_paste.converter import (
     MARK_QUANTITY_ISSUE,
     NEW_BLACKCAT_HEADERS,
     ONE_PIECE_HEADERS,
+    ONE_PIECE_REQUIRED_HEADERS,
+    OrderSetMismatchError,
     UploadConverter,
+    WORKBOOK_ROLE_NEW_BLACKCAT,
+    WORKBOOK_ROLE_ONE_PIECE,
+    WORKBOOK_ROLE_YAMATO_SENDER,
+    YAMATO_SENDER_HEADERS,
     chunk_records,
     clone_template_row,
+    detect_workbook_role,
     make_pdf_label_marker,
+    resolve_file_paste_sources,
+    set_text,
     split_records_by_sku_kind,
+    write_order_mismatch_report,
 )
 from modules.file_paste.template import load_upload_template
 
@@ -38,8 +48,45 @@ class UploadConverterTest(unittest.TestCase):
             sheet.append([row.get(header, "") for header in headers])
         workbook.save(path)
 
+    def create_sender_source_for(self, source_path, sender_rows=None, suffix="sender"):
+        source_book = load_workbook(source_path, data_only=True)
+        try:
+            sheet = source_book.active
+            headers = [cell.value for cell in sheet[1]]
+            header_map = {header: index for index, header in enumerate(headers) if header}
+            if not all(header in header_map for header in ONE_PIECE_HEADERS):
+                return None
+            if sender_rows is None:
+                sender_rows = []
+                for row in sheet.iter_rows(min_row=2, values_only=True):
+                    values = {
+                        header: row[index]
+                        for header, index in header_map.items()
+                    }
+                    if values.get("参考单号"):
+                        sender_rows.append({
+                            "お客様管理番号(内部ID)": values.get("参考单号"),
+                            "お届け先電話番号": values.get("收件电话"),
+                            "お届け先郵便番号": values.get("收件邮编"),
+                            "お届け先名": values.get("收件人"),
+                            "ご依頼主電話番号": "08000000001",
+                        })
+        finally:
+            source_book.close()
+
+        sender_path = Path(source_path).with_name(f"{Path(source_path).stem}-{suffix}.xlsx")
+        self.create_workbook(sender_path, YAMATO_SENDER_HEADERS, sender_rows)
+        return sender_path
+
+    def convert(self, source_path, output_dir, **kwargs):
+        if "sender_source_path" not in kwargs:
+            sender_source_path = self.create_sender_source_for(source_path)
+            if sender_source_path:
+                kwargs["sender_source_path"] = sender_source_path
+        return UploadConverter().convert(source_path, output_dir, **kwargs)
+
     def convert_and_load(self, source_path, temp_dir):
-        result = UploadConverter().convert(source_path, Path(temp_dir), open_after=False)
+        result = self.convert(source_path, Path(temp_dir), open_after=False)
         workbook = load_workbook(result["output_path"])
         return result, workbook.active
 
@@ -98,6 +145,118 @@ class UploadConverterTest(unittest.TestCase):
             "客户编号": "12029",
         }
 
+    @staticmethod
+    def sender_row(one_piece_row, requester_phone="08000000001"):
+        return {
+            "お客様管理番号(内部ID)": one_piece_row["参考单号"],
+            "お届け先電話番号": one_piece_row["收件电话"],
+            "お届け先郵便番号": one_piece_row["收件邮编"],
+            "お届け先名": one_piece_row["收件人"],
+            "ご依頼主電話番号": requester_phone,
+        }
+
+    def test_file_selection_auto_detects_reversed_main_and_sender_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            sender_path = Path(temp_dir) / "sender.xlsx"
+            row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, [row])
+            self.create_workbook(
+                sender_path,
+                YAMATO_SENDER_HEADERS,
+                [self.sender_row(row)],
+            )
+
+            selection = resolve_file_paste_sources([sender_path, source_path])
+            source_role = detect_workbook_role(source_path)
+            sender_role = detect_workbook_role(sender_path)
+
+        self.assertEqual(selection["source_path"], str(source_path.resolve()))
+        self.assertEqual(selection["sender_source_path"], str(sender_path.resolve()))
+        self.assertEqual(source_role, WORKBOOK_ROLE_ONE_PIECE)
+        self.assertEqual(sender_role, WORKBOOK_ROLE_YAMATO_SENDER)
+
+    def test_file_selection_allows_a_single_new_blackcat_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "blackcat.xlsx"
+            self.create_workbook(source_path, NEW_BLACKCAT_HEADERS, [])
+
+            selection = resolve_file_paste_sources([source_path])
+
+            self.assertEqual(detect_workbook_role(source_path), WORKBOOK_ROLE_NEW_BLACKCAT)
+            self.assertEqual(selection["source_path"], str(source_path.resolve()))
+            self.assertIsNone(selection["sender_source_path"])
+
+    def test_file_selection_rejects_missing_duplicate_or_incompatible_roles(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            main_one = Path(temp_dir) / "main-one.xlsx"
+            main_two = Path(temp_dir) / "main-two.xlsx"
+            sender = Path(temp_dir) / "sender.xlsx"
+            blackcat = Path(temp_dir) / "blackcat.xlsx"
+            unknown = Path(temp_dir) / "unknown.xlsx"
+            row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+            main_headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(main_one, main_headers, [row])
+            self.create_workbook(main_two, main_headers, [row])
+            self.create_workbook(sender, YAMATO_SENDER_HEADERS, [self.sender_row(row)])
+            self.create_workbook(blackcat, NEW_BLACKCAT_HEADERS, [])
+            self.create_workbook(unknown, ["unknown"], [])
+
+            cases = [
+                ([main_one], "还需要同时选择"),
+                ([sender], "不能单独生成"),
+                ([main_one, main_one], "重复选择"),
+                ([main_one, main_two], "组合不正确"),
+                ([blackcat, sender], "组合不正确"),
+                ([main_one, sender, blackcat], "最多选择两份"),
+                ([unknown], "无法识别 Excel 类型"),
+            ]
+            for paths, message in cases:
+                with self.subTest(message=message):
+                    with self.assertRaisesRegex(ConversionError, message):
+                        resolve_file_paste_sources(paths)
+
+    def test_one_piece_role_requires_and_checks_all_business_critical_headers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            incomplete_path = Path(temp_dir) / "incomplete-one-piece.xlsx"
+            duplicate_path = Path(temp_dir) / "duplicate-shelf.xlsx"
+            self.create_workbook(incomplete_path, ONE_PIECE_HEADERS, [])
+            self.create_workbook(
+                duplicate_path,
+                ONE_PIECE_REQUIRED_HEADERS + ["货架"],
+                [],
+            )
+
+            with self.assertRaisesRegex(ConversionError, "无法识别 Excel 类型"):
+                detect_workbook_role(incomplete_path)
+            with self.assertRaisesRegex(ConversionError, "必需表头重复"):
+                detect_workbook_role(duplicate_path)
+
+    def test_converter_accepts_reversed_main_and_sender_arguments(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, [row])
+            sender_path = self.create_sender_source_for(source_path)
+
+            result = UploadConverter().convert(
+                sender_path,
+                Path(temp_dir) / "output",
+                open_after=False,
+                sender_source_path=source_path,
+            )
+            workbook = load_workbook(result["output_path"], data_only=True)
+            try:
+                requester_phone = workbook.active["T2"].value
+            finally:
+                workbook.close()
+
+        self.assertEqual(result["source_type"], "一件代发表格")
+        self.assertEqual(result["phone_merge_count"], 1)
+        self.assertEqual(requester_phone, "08000000001")
+
     def test_make_pdf_label_marker_uses_fixed_format(self):
         self.assertEqual(
             make_pdf_label_marker("1-3-2-1", "12029", "REF-1"),
@@ -113,7 +272,7 @@ class UploadConverterTest(unittest.TestCase):
                 {**self.one_piece_row("REF-MANY", "SKU-MANY", 2, "1-3-2-2"), "客户编号": "12029"},
             ]
             self.create_workbook(source_path, headers, rows)
-            result = UploadConverter().convert(source_path, Path(temp_dir), open_after=False)
+            result = self.convert(source_path, Path(temp_dir), open_after=False)
             complete_book = load_workbook(result["output_paths"][2], data_only=True)
             try:
                 ab_values = [complete_book.active[f"AB{row}"].value for row in (2, 3)]
@@ -125,6 +284,431 @@ class UploadConverterTest(unittest.TestCase):
         self.assertEqual(ab_values, ["LP[1-3-2-1/12029]", "1-3-2-2"])
         self.assertEqual(ac_values, [None, None])
         self.assertEqual(ad_values, ["SKU-ONE*1", "SKU-MANY*2"])
+
+    def test_one_piece_requires_a_sender_phone_source(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [self.one_piece_row("REF-1", "SKU-1", 1, "1-1")]
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, rows)
+
+            with self.assertRaisesRegex(ConversionError, "还需要同时选择"):
+                UploadConverter().convert(source_path, output_dir, open_after=False)
+
+            self.assertFalse(output_dir.exists())
+
+    def test_one_piece_matches_requester_phone_by_reference_before_sorting(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            rows = [
+                self.one_piece_row("REF-C", "SKU-C", 1, "3-1"),
+                self.one_piece_row("REF-A", "SKU-A", 1, "1-1"),
+                self.one_piece_row("REF-B", "SKU-B", 1, "2-1"),
+            ]
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, rows)
+            expected = {
+                "REF-A": "08000000001",
+                "REF-B": "08000000002",
+                "REF-C": "08000000003",
+            }
+            sender_rows = [
+                self.sender_row(rows[2], expected["REF-B"]),
+                self.sender_row(rows[0], expected["REF-C"]),
+                self.sender_row(rows[1], expected["REF-A"]),
+            ]
+            sender_path = self.create_sender_source_for(source_path, sender_rows)
+
+            result = UploadConverter().convert(
+                source_path,
+                Path(temp_dir) / "output",
+                open_after=False,
+                sender_source_path=sender_path,
+            )
+            workbook = load_workbook(result["output_paths"][0], data_only=True)
+            try:
+                sheet = workbook.active
+                references = [sheet[f"A{row}"].value for row in range(2, 5)]
+                actual = {
+                    sheet[f"A{row}"].value: sheet[f"T{row}"].value
+                    for row in range(2, 5)
+                }
+                formats = [sheet[f"T{row}"].number_format for row in range(2, 5)]
+            finally:
+                workbook.close()
+
+        self.assertEqual(references, ["REF-A", "REF-B", "REF-C"])
+        self.assertEqual(actual, expected)
+        self.assertEqual(formats, ["@", "@", "@"])
+        self.assertEqual(result["phone_merge_count"], 3)
+
+    def test_sender_source_requires_the_same_unique_order_keys(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [self.one_piece_row("REF-1", "SKU-1", 1, "1-1")]
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, rows)
+
+            mismatch = self.sender_row(rows[0])
+            mismatch["お客様管理番号(内部ID)"] = "OTHER-REF"
+            sender_path = self.create_sender_source_for(source_path, [mismatch])
+            with self.assertRaisesRegex(ConversionError, "数据不一致明细已导出"):
+                UploadConverter().convert(
+                    source_path,
+                    output_dir,
+                    open_after=False,
+                    sender_source_path=sender_path,
+                )
+
+            reports = list(output_dir.glob("数据不一致明细_*.xlsx"))
+            self.assertEqual(len(reports), 1)
+            report_book = load_workbook(reports[0], data_only=True)
+            try:
+                primary_only = report_book["一件代发表未匹配"]
+                sender_only = report_book["黑猫辅助表未匹配"]
+                self.assertEqual(primary_only["B2"].value, "REF-1")
+                self.assertEqual(sender_only["B2"].value, "OTHER-REF")
+            finally:
+                report_book.close()
+
+            duplicate_path = self.create_sender_source_for(
+                source_path,
+                [self.sender_row(rows[0]), self.sender_row(rows[0])],
+                suffix="duplicate-sender",
+            )
+            duplicate_output_dir = Path(temp_dir) / "duplicate-output"
+            with self.assertRaisesRegex(ConversionError, "黑猫辅助表未匹配 1 条"):
+                UploadConverter().convert(
+                    source_path,
+                    duplicate_output_dir,
+                    open_after=False,
+                    sender_source_path=duplicate_path,
+                )
+
+            duplicate_reports = list(
+                duplicate_output_dir.glob("数据不一致明细_*.xlsx")
+            )
+            self.assertEqual(len(duplicate_reports), 1)
+            duplicate_report = load_workbook(duplicate_reports[0], data_only=True)
+            try:
+                self.assertEqual(
+                    duplicate_report["黑猫辅助表未匹配"]["B2"].value,
+                    "REF-1",
+                )
+            finally:
+                duplicate_report.close()
+
+    def test_equal_duplicate_keys_still_stop_without_generating_upload_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, [row, row])
+            sender_path = self.create_sender_source_for(
+                source_path,
+                [self.sender_row(row), self.sender_row(row)],
+            )
+
+            with self.assertRaisesRegex(ConversionError, "重复订单键"):
+                UploadConverter().convert(
+                    source_path,
+                    output_dir,
+                    open_after=False,
+                    sender_source_path=sender_path,
+                )
+
+            self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_text_writer_preserves_formula_like_values_as_plain_text(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "text.xlsx"
+            workbook = Workbook()
+            try:
+                set_text(workbook.active, "A1", "=1+1")
+                workbook.save(output_path)
+            finally:
+                workbook.close()
+
+            saved_book = load_workbook(output_path, data_only=False)
+            try:
+                cell = saved_book.active["A1"]
+                self.assertEqual(cell.value, "=1+1")
+                self.assertEqual(cell.data_type, "s")
+                self.assertEqual(cell.number_format, "@")
+            finally:
+                saved_book.close()
+
+    def test_different_row_counts_stop_and_export_only_the_unmatched_orders(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [
+                self.one_piece_row(
+                    f"REF-{index:03d}",
+                    f"SKU-{index:03d}",
+                    1,
+                    f"1-{index}",
+                )
+                for index in range(1, 56)
+            ]
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, rows)
+            sender_path = self.create_sender_source_for(
+                source_path,
+                [self.sender_row(row) for row in rows[:53]],
+            )
+
+            with self.assertRaisesRegex(
+                ConversionError,
+                "一件代发表 55 条，黑猫辅助表 53 条",
+            ):
+                UploadConverter().convert(
+                    source_path,
+                    output_dir,
+                    open_after=False,
+                    sender_source_path=sender_path,
+                )
+
+            reports = list(output_dir.glob("数据不一致明细_*.xlsx"))
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(list(output_dir.glob("黑猫上传表_*")), [])
+            report_book = load_workbook(reports[0], data_only=True)
+            try:
+                summary_values = {
+                    row[0]: row[1]
+                    for row in report_book["对比说明"].iter_rows(
+                        min_row=2,
+                        values_only=True,
+                    )
+                }
+                primary_only = report_book["一件代发表未匹配"]
+                sender_only = report_book["黑猫辅助表未匹配"]
+                self.assertEqual(summary_values["一件代发表数据量"], "55")
+                self.assertEqual(summary_values["黑猫辅助表数据量"], "53")
+                self.assertEqual(primary_only.max_row, 3)
+                self.assertEqual(primary_only["B2"].value, "REF-054")
+                self.assertEqual(primary_only["B3"].value, "REF-055")
+                self.assertEqual(primary_only["F2"].value, "SKU-054")
+                self.assertEqual(sender_only.max_row, 1)
+            finally:
+                report_book.close()
+
+    def test_more_sender_orders_export_only_the_sender_difference(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [
+                self.one_piece_row("REF-1", "SKU-1", 1, "1-1"),
+                self.one_piece_row("REF-2", "SKU-2", 1, "1-2"),
+            ]
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, rows)
+            extra_row = self.one_piece_row("REF-3", "SKU-3", 1, "1-3")
+            sender_path = self.create_sender_source_for(
+                source_path,
+                [
+                    self.sender_row(rows[0]),
+                    self.sender_row(rows[1]),
+                    self.sender_row(extra_row),
+                ],
+            )
+
+            with self.assertRaisesRegex(
+                ConversionError,
+                "一件代发表 2 条，黑猫辅助表 3 条",
+            ):
+                UploadConverter().convert(
+                    sender_path,
+                    output_dir,
+                    open_after=False,
+                    sender_source_path=source_path,
+                )
+
+            reports = list(output_dir.glob("数据不一致明细_*.xlsx"))
+            self.assertEqual(len(reports), 1)
+            report_book = load_workbook(reports[0], data_only=True)
+            try:
+                primary_only = report_book["一件代发表未匹配"]
+                sender_only = report_book["黑猫辅助表未匹配"]
+                self.assertEqual(primary_only.max_row, 1)
+                self.assertEqual(sender_only.max_row, 2)
+                self.assertEqual(sender_only["B2"].value, "REF-3")
+            finally:
+                report_book.close()
+
+    def test_empty_sender_table_exports_all_main_orders_as_the_difference(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            sender_path = Path(temp_dir) / "sender.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, [row])
+            self.create_workbook(sender_path, YAMATO_SENDER_HEADERS, [])
+
+            with self.assertRaisesRegex(
+                ConversionError,
+                "一件代发表 1 条，黑猫辅助表 0 条",
+            ):
+                UploadConverter().convert(
+                    source_path,
+                    output_dir,
+                    open_after=False,
+                    sender_source_path=sender_path,
+                )
+
+            reports = list(output_dir.glob("数据不一致明细_*.xlsx"))
+            self.assertEqual(len(reports), 1)
+            report_book = load_workbook(reports[0], data_only=True)
+            try:
+                self.assertEqual(
+                    report_book["一件代发表未匹配"]["B2"].value,
+                    "REF-1",
+                )
+                self.assertEqual(report_book["黑猫辅助表未匹配"].max_row, 1)
+            finally:
+                report_book.close()
+
+    def test_mismatch_report_keeps_formula_like_values_as_plain_text(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mismatch = OrderSetMismatchError(
+                "mismatch",
+                [{
+                    "source_row": 2,
+                    "reference": "=1+1",
+                    "recipient": "=HYPERLINK(\"https://example.invalid\",\"x\")",
+                }],
+                [],
+                1,
+                0,
+            )
+            report_path = write_order_mismatch_report(
+                mismatch,
+                Path(temp_dir),
+                Path(temp_dir) / "=source.xlsx",
+                Path(temp_dir) / "sender.xlsx",
+            )
+            report_book = load_workbook(report_path, data_only=False)
+            try:
+                summary = report_book["对比说明"]
+                primary_only = report_book["一件代发表未匹配"]
+                self.assertEqual(summary["B4"].value, "=source.xlsx")
+                self.assertEqual(summary["B4"].data_type, "s")
+                self.assertEqual(primary_only["B2"].value, "=1+1")
+                self.assertEqual(primary_only["B2"].data_type, "s")
+                self.assertEqual(primary_only["C2"].data_type, "s")
+            finally:
+                report_book.close()
+
+            self.assertEqual(list(Path(temp_dir).glob(".*.tmp.xlsx")), [])
+
+    def test_sender_source_rejects_recipient_identity_conflicts(self):
+        cases = [
+            ("お届け先電話番号", "09000000000", "收件电话不一致"),
+            ("お届け先郵便番号", "9999999", "收件邮编不一致"),
+            ("お届け先名", "別人", "收件人名不一致"),
+        ]
+        for field, value, message in cases:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temp_dir:
+                source_path = Path(temp_dir) / "one-piece.xlsx"
+                output_dir = Path(temp_dir) / "output"
+                rows = [self.one_piece_row("REF-1", "SKU-1", 1, "1-1")]
+                headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+                self.create_workbook(source_path, headers, rows)
+                sender_row = self.sender_row(rows[0])
+                sender_row[field] = value
+                sender_path = self.create_sender_source_for(source_path, [sender_row])
+
+                with self.assertRaisesRegex(ConversionError, message):
+                    UploadConverter().convert(
+                        source_path,
+                        output_dir,
+                        open_after=False,
+                        sender_source_path=sender_path,
+                    )
+
+                self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_sender_source_rejects_blank_invalid_or_numeric_requester_phone(self):
+        cases = ["", "not-a-phone", "1800000000", 8000000001]
+        for index, requester_phone in enumerate(cases):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as temp_dir:
+                source_path = Path(temp_dir) / "one-piece.xlsx"
+                output_dir = Path(temp_dir) / "output"
+                rows = [self.one_piece_row("REF-1", "SKU-1", 1, "1-1")]
+                headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+                self.create_workbook(source_path, headers, rows)
+                sender_path = self.create_sender_source_for(
+                    source_path,
+                    [self.sender_row(rows[0], requester_phone)],
+                )
+
+                with self.assertRaisesRegex(ConversionError, "客服号码为空、不是文本或格式不正确"):
+                    UploadConverter().convert(
+                        source_path,
+                        output_dir,
+                        open_after=False,
+                        sender_source_path=sender_path,
+                    )
+
+                self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_sender_source_rejects_duplicate_required_headers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [self.one_piece_row("REF-1", "SKU-1", 1, "1-1")]
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, rows)
+            sender_path = Path(temp_dir) / "duplicate-header.xlsx"
+            self.create_workbook(
+                sender_path,
+                YAMATO_SENDER_HEADERS + ["ご依頼主電話番号"],
+                [self.sender_row(rows[0])],
+            )
+
+            with self.assertRaisesRegex(ConversionError, "必需表头重复"):
+                UploadConverter().convert(
+                    source_path,
+                    output_dir,
+                    open_after=False,
+                    sender_source_path=sender_path,
+                )
+
+            self.assertFalse(output_dir.exists())
+
+    def test_sender_source_rejects_numeric_order_keys_or_recipient_phones(self):
+        cases = [
+            ({"参考单号": 123456789}, "订单键必须按文本保存"),
+            ({"收件电话": 9012345678}, "收件电话不一致"),
+        ]
+        for overrides, message in cases:
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as temp_dir:
+                source_path = Path(temp_dir) / "one-piece.xlsx"
+                output_dir = Path(temp_dir) / "output"
+                row = {
+                    **self.one_piece_row("REF-1", "SKU-1", 1, "1-1"),
+                    **overrides,
+                }
+                headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+                self.create_workbook(source_path, headers, [row])
+                sender_path = self.create_sender_source_for(
+                    source_path,
+                    [self.sender_row(row)],
+                )
+
+                with self.assertRaisesRegex(ConversionError, message):
+                    UploadConverter().convert(
+                        source_path,
+                        output_dir,
+                        open_after=False,
+                        sender_source_path=sender_path,
+                    )
+
+                self.assertEqual(list(output_dir.iterdir()), [])
 
     def test_marker_rejects_invalid_components(self):
         with self.assertRaisesRegex(ConversionError, "REF-BAD"):
@@ -214,6 +798,34 @@ class UploadConverterTest(unittest.TestCase):
         self.assertEqual(values[1][29], "*3")
         self.assertEqual(result["source_type"], "黑猫新版表格")
 
+    def test_blackcat_keeps_legacy_behavior_for_a_non_order_footer_row(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "blackcat.xlsx"
+            headers = NEW_BLACKCAT_HEADERS + ["备注"]
+            self.create_workbook(source_path, headers, [
+                {
+                    "单号": "NB-1",
+                    "收件人电话": "09012345678",
+                    "收件邮编": "1050011",
+                    "收件地址": "東京都港区芝公園1-2-3",
+                    "详细地址": "101号室",
+                    "收件姓名": "山田太郎",
+                    "sku": "sku-a",
+                    "明细": "*1",
+                    "备注": "宅急便",
+                },
+                {"备注": "footer"},
+            ])
+
+            result = UploadConverter().convert(
+                source_path,
+                Path(temp_dir) / "output",
+                open_after=False,
+            )
+
+        self.assertEqual(result["row_count"], 1)
+        self.assertEqual(result["source_type"], "黑猫新版表格")
+
     def test_one_piece_writes_zero_for_takkyubin(self):
         _, values, _ = self.convert_and_load_one_piece([
             self.one_piece_row("TAK", "sku-a", 1, "1-1", shipping_method="宅急便"),
@@ -285,7 +897,7 @@ class UploadConverterTest(unittest.TestCase):
             ])
             events = []
 
-            result = UploadConverter().convert(
+            result = self.convert(
                 source_path,
                 Path(temp_dir) / "output",
                 open_after=False,
@@ -319,7 +931,7 @@ class UploadConverterTest(unittest.TestCase):
                     first_row_written.set()
 
             def convert():
-                result_box["result"] = UploadConverter().convert(
+                result_box["result"] = self.convert(
                     source_path,
                     Path(temp_dir) / "output",
                     open_after=False,
@@ -355,7 +967,7 @@ class UploadConverterTest(unittest.TestCase):
                     control.cancel()
 
             with self.assertRaises(ConversionCancelled):
-                UploadConverter().convert(
+                self.convert(
                     source_path,
                     output_dir,
                     open_after=False,
@@ -382,7 +994,7 @@ class UploadConverterTest(unittest.TestCase):
 
             with patch("modules.file_paste.converter.MAX_OUTPUT_ROWS", 1):
                 with self.assertRaises(ConversionCancelled):
-                    UploadConverter().convert(
+                    self.convert(
                         source_path,
                         output_dir,
                         open_after=False,
@@ -403,7 +1015,7 @@ class UploadConverterTest(unittest.TestCase):
             self.create_workbook(source_path, headers, rows)
             events = []
 
-            result = UploadConverter().convert(
+            result = self.convert(
                 source_path,
                 Path(temp_dir) / "output",
                 open_after=False,
@@ -465,7 +1077,7 @@ class UploadConverterTest(unittest.TestCase):
             ])
 
             with patch("modules.file_paste.converter.MAX_OUTPUT_ROWS", 3):
-                result = UploadConverter().convert(
+                result = self.convert(
                     source_path,
                     Path(temp_dir) / "output",
                     open_after=False,
@@ -492,7 +1104,7 @@ class UploadConverterTest(unittest.TestCase):
             self.create_workbook(source_path, headers, [])
 
             with self.assertRaisesRegex(ValueError, "没有可生成的有效订单"):
-                UploadConverter().convert(source_path, output_dir, open_after=False)
+                self.convert(source_path, output_dir, open_after=False)
 
             self.assertEqual(list(output_dir.iterdir()), [])
 
@@ -518,7 +1130,7 @@ class UploadConverterTest(unittest.TestCase):
             with patch("modules.file_paste.converter.MAX_OUTPUT_ROWS", 1):
                 with patch.object(Workbook, "save", fail_second_save):
                     with self.assertRaisesRegex(OSError, "模拟保存失败"):
-                        UploadConverter().convert(source_path, output_dir, open_after=False)
+                        self.convert(source_path, output_dir, open_after=False)
 
             self.assertEqual(list(output_dir.iterdir()), [])
 

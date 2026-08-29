@@ -2,7 +2,7 @@
   "id": "scan_check",
   "name_key": "module.scan_check.name",
   "description_key": "module.scan_check.description",
-  "version": "4.4.0",
+  "version": "5.0.4",
   "enabled": true,
   "category": "business"
 }

@@ -62,19 +62,15 @@ def run_self_test(output_path=None):
 
     try:
         import playwright  # noqa: F401
-        from datetime import date
         from modules.scan_check.co_creation_browser import (
             CoCreationPageSnapshot,
-            select_recent_two_day_records,
+            select_current_query_records,
         )
 
         snapshot = CoCreationPageSnapshot.from_payload({
-            "visible_dates": ["2026-07-31", "2026-08-01"],
             "records": [{"出库单号": "390699098392", "SKU": "SELFTEST"}],
         })
-        records = select_recent_two_day_records(
-            [snapshot], date(2026, 7, 31), date(2026, 8, 1)
-        )
+        records = select_current_query_records([snapshot])
         record(
             "validate Co-creation read-only scan source",
             records == [{"出库单号": "390699098392", "SKU": "SELFTEST"}],
@@ -148,11 +144,12 @@ def run_self_test(output_path=None):
                 record(f"execute {module_id} entry", False, error)
 
         try:
-            from openpyxl import Workbook
+            from openpyxl import Workbook, load_workbook
 
             with tempfile.TemporaryDirectory(prefix="blackcat_self_test_") as temp_name:
                 temp_dir = Path(temp_name)
                 excel_path = temp_dir / "sample_one_piece.xlsx"
+                sender_excel_path = temp_dir / "sample_sender_phone.xlsx"
                 excel_output_dir = temp_dir / "excel_output"
 
                 wb = Workbook()
@@ -166,20 +163,46 @@ def run_self_test(output_path=None):
                     "東京都", "新宿区", "西新宿1-1-1", "101", "SelfTest", "1600023", 1, "1-1", "12027",
                 ])
                 wb.save(excel_path)
+                wb.close()
+
+                sender_wb = Workbook()
+                sender_ws = sender_wb.active
+                sender_ws.append([
+                    "お客様管理番号(内部ID)",
+                    "お届け先電話番号",
+                    "お届け先郵便番号",
+                    "お届け先名",
+                    "ご依頼主電話番号",
+                ])
+                sender_ws.append([
+                    "SELFTEST001", "0312345678", "1600023", "山田太郎", "08000000001",
+                ])
+                sender_wb.save(sender_excel_path)
+                sender_wb.close()
 
                 excel_result = registry.run("file_paste", {
                     "source_path": str(excel_path),
+                    "sender_source_path": str(sender_excel_path),
                     "output_dir": excel_output_dir,
                     "open_after": False,
                 })
                 excel_data = excel_result.data or {}
                 excel_output = Path(excel_data.get("output_path", ""))
+                requester_phone_ok = False
+                if excel_output.exists():
+                    output_wb = load_workbook(excel_output, data_only=True)
+                    try:
+                        requester_phone_ok = output_wb.active["T2"].value == "08000000001"
+                    finally:
+                        output_wb.close()
                 record(
                     "run file_paste sample workbook",
                     excel_result.ok
                     and excel_data.get("row_count") == 1
+                    and excel_data.get("phone_merge_count") == 1
                     and excel_data.get("address_overflow_count") == 0
                     and excel_data.get("quantity_issue_count") == 0
+                    and requester_phone_ok
                     and excel_output.exists(),
                     excel_result.message,
                 )

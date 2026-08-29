@@ -44,9 +44,7 @@ class CoCreationSingleItemSourceTest(unittest.TestCase):
                 {"出库单号": "390699098392", "SKU": "SKU-ONE", "数量": 1, "状态": "待发货", "商品名称": "测试商品"},
                 {"出库单号": "390699098395", "SKU": "SKU-A", "数量": 1, "状态": "待发货"},
                 {"出库单号": "390699098395", "SKU": "SKU-B", "数量": 1, "状态": "待发货"},
-            ],
-            start_date="2026-07-31",
-            end_date="2026-08-01",
+            ]
         )
 
         self.assertEqual(summary["order_count"], 1)
@@ -66,9 +64,7 @@ class CoCreationSingleItemSourceTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "没有可用的单件待发货订单"):
             service.load_co_creation_rows(
-                [{"出库单号": "390699098395", "SKU": "SKU-A", "数量": 2, "状态": "待发货"}],
-                start_date="2026-07-31",
-                end_date="2026-08-01",
+                [{"出库单号": "390699098395", "SKU": "SKU-A", "数量": 2, "状态": "待发货"}]
             )
 
     def test_continued_order_or_multiline_sku_is_never_accepted_as_one_piece(self):
@@ -93,9 +89,7 @@ class CoCreationSingleItemSourceTest(unittest.TestCase):
             [
                 {"出库单号": "390699098392", "SKU": "SKU-ONE", "数量": 1, "状态": "待发货"},
                 {"出库单号": "390699098393", "SKU": "SKU-TWO", "数量": 2, "状态": "待发货"},
-            ],
-            start_date="2026-07-31",
-            end_date="2026-08-01",
+            ]
         )
 
         restored = self.create_service().summary()

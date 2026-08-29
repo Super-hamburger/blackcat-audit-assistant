@@ -1,9 +1,9 @@
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QProgressBar, QPushButton
 
-from modules.file_paste.converter import ConversionCancelled, ConversionControl
+from modules.file_paste.converter import ConversionCancelled, ConversionControl, ConversionError
 from ui import main_window
 
 
@@ -142,9 +142,214 @@ class FilePasteProgressTest(unittest.TestCase):
         window = main_window.MainWindow()
         try:
             self.assertFalse(hasattr(window, "excel_progress_timer"))
+            self.assertTrue(hasattr(window, "excel_sender_input"))
+            self.assertIn("客服号码", window.excel_sender_input.placeholderText())
         finally:
             window.close()
             app.processEvents()
+
+    def test_module_forwards_the_sender_source_path(self):
+        from modules.file_paste import module as file_paste_module
+
+        expected = {"output_path": "C:/temp/output.xlsx"}
+        with patch(
+            "modules.file_paste.converter.UploadConverter.convert",
+            return_value=expected,
+        ) as convert:
+            result = file_paste_module.run({
+                "source_path": "one-piece.xlsx",
+                "sender_source_path": "sender.xlsx",
+                "output_dir": "C:/temp/output",
+                "open_after": False,
+            })
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.data, expected)
+        self.assertEqual(convert.call_args.kwargs["sender_source_path"], "sender.xlsx")
+
+    def test_generate_action_forwards_both_selected_files(self):
+        QApplication.instance() or QApplication([])
+        window = type("FilePasteWindow", (), {})()
+        window.excel_input = QLineEdit("C:/temp/one-piece.xlsx")
+        window.excel_sender_input = QLineEdit("C:/temp/sender.xlsx")
+        window.excel_output_dir_input = QLineEdit("C:/temp/output")
+        window.play_click_sound = lambda: None
+        window.play_error_sound = lambda: None
+        window.add_excel_log = lambda *args: None
+        window.apply_file_paste_selection = lambda selection: (
+            main_window.MainWindow.apply_file_paste_selection(window, selection)
+        )
+        calls = []
+        window.start_excel_conversion = lambda *args: calls.append(args)
+
+        selection = {
+            "source_path": "C:/temp/one-piece.xlsx",
+            "sender_source_path": "C:/temp/sender.xlsx",
+            "source_type": "一件代发表格",
+        }
+        with patch(
+            "modules.file_paste.converter.resolve_file_paste_sources",
+            return_value=selection,
+        ):
+            main_window.MainWindow.convert_upload_excel(window)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "C:/temp/one-piece.xlsx")
+        self.assertEqual(calls[0][1], main_window.Path("C:/temp/output"))
+        self.assertEqual(calls[0][2], "C:/temp/sender.xlsx")
+
+    def test_selecting_a_new_main_file_clears_the_previous_sender_file(self):
+        QApplication.instance() or QApplication([])
+        window = type("FilePasteWindow", (), {})()
+        window.excel_input = QLineEdit("C:/temp/old-main.xlsx")
+        window.excel_sender_input = QLineEdit("C:/temp/old-sender.xlsx")
+        window.excel_source = "C:/temp/old-main.xlsx"
+        window.excel_sender_source = "C:/temp/old-sender.xlsx"
+        window.play_click_sound = lambda: None
+        window.play_import_sound = lambda: None
+        logs = []
+        window.add_excel_log = lambda level, message: logs.append((level, message))
+        window.clear_sender_excel = lambda **kwargs: main_window.MainWindow.clear_sender_excel(
+            window,
+            **kwargs,
+        )
+
+        with patch.object(
+            main_window.QFileDialog,
+            "getOpenFileName",
+            return_value=("C:/temp/new-main.xlsx", ""),
+        ):
+            main_window.MainWindow.select_upload_excel(window)
+
+        self.assertEqual(window.excel_input.text(), "C:/temp/new-main.xlsx")
+        self.assertEqual(window.excel_sender_input.text(), "")
+        self.assertEqual(window.excel_sender_source, "")
+        self.assertTrue(any("原客服号码辅助表已清空" in message for _, message in logs))
+
+    def test_same_main_and_sender_file_is_logged_and_not_started(self):
+        QApplication.instance() or QApplication([])
+        window = type("FilePasteWindow", (), {})()
+        window.excel_input = QLineEdit("C:/temp/same.xlsx")
+        window.excel_sender_input = QLineEdit("C:/temp/same.xlsx")
+        window.excel_output_dir_input = QLineEdit("C:/temp/output")
+        window.play_click_sound = lambda: None
+        window.play_error_sound = lambda: None
+        calls = []
+        logs = []
+        window.start_excel_conversion = lambda *args: calls.append(args)
+        window.add_excel_log = lambda level, message: logs.append((level, message))
+
+        with (
+            patch.object(main_window, "show_warning") as warning,
+            patch(
+                "modules.file_paste.converter.resolve_file_paste_sources",
+                side_effect=ConversionError("不能重复选择同一份 Excel。"),
+            ),
+        ):
+            main_window.MainWindow.convert_upload_excel(window)
+
+        self.assertEqual(calls, [])
+        self.assertTrue(any(level == "ERROR" for level, _ in logs))
+        warning.assert_called_once()
+
+    def test_multi_select_auto_assigns_reversed_main_and_sender_files(self):
+        QApplication.instance() or QApplication([])
+        window = type("FilePasteWindow", (), {})()
+        window.excel_input = QLineEdit()
+        window.excel_sender_input = QLineEdit()
+        window.excel_source = ""
+        window.excel_sender_source = ""
+        window.play_click_sound = lambda: None
+        window.play_import_sound = lambda: None
+        window.play_error_sound = lambda: None
+        logs = []
+        window.add_excel_log = lambda level, message: logs.append((level, message))
+        window.apply_file_paste_selection = lambda selection: (
+            main_window.MainWindow.apply_file_paste_selection(window, selection)
+        )
+        selection = {
+            "source_path": "C:/temp/one-piece.xlsx",
+            "sender_source_path": "C:/temp/sender.xlsx",
+            "source_type": "一件代发表格",
+        }
+
+        with (
+            patch.object(
+                main_window.QFileDialog,
+                "getOpenFileNames",
+                return_value=(["C:/temp/sender.xlsx", "C:/temp/one-piece.xlsx"], ""),
+            ),
+            patch(
+                "modules.file_paste.converter.resolve_file_paste_sources",
+                return_value=selection,
+            ) as resolve,
+        ):
+            main_window.MainWindow.select_excel_files(window)
+
+        resolve.assert_called_once_with(
+            ["C:/temp/sender.xlsx", "C:/temp/one-piece.xlsx"]
+        )
+        self.assertEqual(window.excel_input.text(), "C:/temp/one-piece.xlsx")
+        self.assertEqual(window.excel_sender_input.text(), "C:/temp/sender.xlsx")
+        self.assertTrue(any("已自动识别" in message for _, message in logs))
+
+    def test_failed_multi_select_keeps_the_previous_valid_selection(self):
+        QApplication.instance() or QApplication([])
+        window = type("FilePasteWindow", (), {})()
+        window.excel_input = QLineEdit("C:/temp/old-main.xlsx")
+        window.excel_sender_input = QLineEdit("C:/temp/old-sender.xlsx")
+        window.excel_source = "C:/temp/old-main.xlsx"
+        window.excel_sender_source = "C:/temp/old-sender.xlsx"
+        window.play_click_sound = lambda: None
+        window.play_import_sound = lambda: None
+        window.play_error_sound = lambda: None
+        logs = []
+        window.add_excel_log = lambda level, message: logs.append((level, message))
+
+        with (
+            patch.object(
+                main_window.QFileDialog,
+                "getOpenFileNames",
+                return_value=(["C:/temp/wrong-one.xlsx", "C:/temp/wrong-two.xlsx"], ""),
+            ),
+            patch(
+                "modules.file_paste.converter.resolve_file_paste_sources",
+                side_effect=ConversionError("所选 Excel 组合不正确。"),
+            ),
+            patch.object(main_window, "show_warning") as warning,
+        ):
+            main_window.MainWindow.select_excel_files(window)
+
+        self.assertEqual(window.excel_input.text(), "C:/temp/old-main.xlsx")
+        self.assertEqual(window.excel_sender_input.text(), "C:/temp/old-sender.xlsx")
+        self.assertEqual(window.excel_source, "C:/temp/old-main.xlsx")
+        self.assertEqual(window.excel_sender_source, "C:/temp/old-sender.xlsx")
+        self.assertTrue(any(level == "ERROR" for level, _ in logs))
+        warning.assert_called_once()
+
+    def test_failed_conversion_reenables_generate_button_and_logs_error(self):
+        QApplication.instance() or QApplication([])
+        window = type("FilePasteWindow", (), {})()
+        window.excel_progress_dialog = None
+        window.excel_progress_bar = None
+        window.excel_progress_status = None
+        window.excel_pause_button = None
+        window.excel_cancel_button = None
+        window.excel_generate_button = QPushButton()
+        window.excel_generate_button.setEnabled(False)
+        window.excel_conversion_cancelled = False
+        window.excel_pending_error = "模拟匹配失败"
+        logs = []
+        window.add_excel_log = lambda level, message: logs.append((level, message))
+        window.play_error_sound = lambda: None
+
+        with patch.object(main_window, "show_warning") as warning:
+            main_window.MainWindow.close_excel_progress_and_report(window)
+
+        self.assertTrue(window.excel_generate_button.isEnabled())
+        self.assertIsNone(window.excel_pending_error)
+        self.assertTrue(any(level == "ERROR" for level, _ in logs))
+        warning.assert_called_once_with(window, "提示", "模拟匹配失败")
 
     def test_progress_dialog_ignores_escape_rejection(self):
         app = QApplication.instance() or QApplication([])
@@ -208,11 +413,13 @@ class FilePasteProgressTest(unittest.TestCase):
             "missing_count": 0,
             "address_overflow_count": 0,
             "quantity_issue_count": 0,
+            "phone_merge_count": 1200,
         })
 
         self.assertIn("生成文件：2 份", message)
         self.assertIn("输出文件夹：C:/temp/黑猫上传表_20260716_120000", message)
         self.assertIn("01_单SKU_第1份_999条.xlsx", message)
+        self.assertIn("逐单匹配客服号码：1200 单", message)
         self.assertIn("已自动打开输出文件夹", message)
 
 

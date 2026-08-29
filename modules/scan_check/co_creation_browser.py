@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -20,7 +19,6 @@ class CoCreationPageReadError(RuntimeError):
 @dataclass(frozen=True)
 class CoCreationNavigationResult:
     reached_pending_shipping: bool
-    date_query_triggered: bool
 
 
 @dataclass(frozen=True)
@@ -67,9 +65,9 @@ class CoCreationPageSnapshot:
 class CoCreationBrowserSession:
     """A visible Edge session dedicated to the read-only scan source.
 
-    The browser never fills forms, clicks page controls, downloads files, or
-    changes orders.  The operator signs in and runs the page query themselves;
-    this adapter only reads the table that is already visible afterwards.
+    The browser never fills or submits query forms, downloads files, or changes
+    orders.  The operator signs in and runs any desired page query themselves;
+    this adapter only navigates to the list and reads all pages of that result.
     """
 
     def __init__(self, *, url: str = CO_CREATION_URL, profile_dir: Path | None = None):
@@ -86,19 +84,14 @@ class CoCreationBrowserSession:
     def is_open(self) -> bool:
         return self._context is not None
 
-    def open(
-        self,
-        *,
-        start_date: date | None = None,
-        end_date: date | None = None,
-    ) -> CoCreationNavigationResult:
+    def open(self) -> CoCreationNavigationResult:
         """Open the site and safely try to reach the pending-shipment list."""
         if self._context is not None:
             try:
                 if self._context.pages:
                     self._page = self._context.pages[-1]
                     self._page.bring_to_front()
-                    return self.navigate_to_pending_shipping(start_date, end_date)
+                    return self.navigate_to_pending_shipping()
             except Exception:
                 self.close()
 
@@ -121,29 +114,24 @@ class CoCreationBrowserSession:
             self._page = self._context.pages[-1] if self._context.pages else self._context.new_page()
             self._page.goto(self.url, wait_until="domcontentloaded")
             self._page.bring_to_front()
-            return self.navigate_to_pending_shipping(start_date, end_date)
+            return self.navigate_to_pending_shipping()
         except Exception as error:
             self.close()
             raise CoCreationPageReadError(
                 "无法打开共创网站。请确认此电脑已安装 Microsoft Edge，网络可访问该网站后重试。"
             ) from error
 
-    def navigate_to_pending_shipping(
-        self,
-        start_date: date | None = None,
-        end_date: date | None = None,
-    ) -> CoCreationNavigationResult:
-        """Only navigate the menu and run the order-list query, never order actions."""
+    def navigate_to_pending_shipping(self) -> CoCreationNavigationResult:
+        """Only navigate to the order list without changing its query."""
         if self._context is None or self._page is None or self.url != CO_CREATION_URL:
-            return CoCreationNavigationResult(False, False)
+            return CoCreationNavigationResult(False)
 
         parent_expanded = False
         pending_shipping_clicked = False
         for _ in range(30):
             table_frame = self._find_order_table_frame()
             if table_frame is not None:
-                queried = self._apply_recent_date_query(table_frame, start_date, end_date)
-                return CoCreationNavigationResult(True, queried)
+                return CoCreationNavigationResult(True)
             for frame in self._page.frames:
                 if pending_shipping_clicked:
                     break
@@ -163,7 +151,7 @@ class CoCreationBrowserSession:
                 # Let the submenu appear before checking its exact navigation label.
                 self._page.wait_for_timeout(200)
             self._page.wait_for_timeout(200)
-        return CoCreationNavigationResult(False, False)
+        return CoCreationNavigationResult(False)
 
     def _find_order_table_frame(self):
         for frame in self._page.frames:
@@ -177,34 +165,17 @@ class CoCreationBrowserSession:
                 return frame
         return None
 
-    @staticmethod
-    def _apply_recent_date_query(
-        frame,
-        start_date: date | None,
-        end_date: date | None,
-    ) -> bool:
-        if start_date is None or end_date is None:
-            return False
-        try:
-            result = frame.evaluate(
-                _SET_RECENT_DATE_QUERY_SCRIPT,
-                {"start": start_date.isoformat(), "end": end_date.isoformat()},
-            )
-        except Exception:
-            return False
-        return bool(result and result.get("query_clicked"))
-
-    def read_recent_two_days(self, start_date: date, end_date: date) -> list[dict[str, str]]:
-        """Read every visible result page for the requested date range.
+    def read_current_query(self) -> list[dict[str, str]]:
+        """Read every page of the operator's current query result.
 
         The only browser interaction is clicking the pagination control labelled
         "下一页".  It never changes an order, submits a form, or downloads data.
         """
         if self._context is None or self._page is None:
-            raise CoCreationPageReadError("请先点击“打开共创（最近2天）”，登录并查询订单。")
+            raise CoCreationPageReadError("请先点击“打开共创待发货页”，登录并查询订单。")
         self.last_read_page_count = 0
         try:
-            frame, snapshot = self._read_selected_snapshot(start_date, end_date)
+            frame, snapshot = self._read_current_snapshot()
         except Exception as error:
             if isinstance(error, CoCreationPageReadError):
                 raise
@@ -224,17 +195,13 @@ class CoCreationBrowserSession:
             )
         if total_pages > 50:
             raise CoCreationPageReadError(
-                "共创返回的页数异常，已停止读取以避免误操作。请缩小日期范围后重试。"
+                "共创返回的页数异常，已停止读取以避免误操作。请在共创页缩小当前查询结果后重试。"
             )
 
         records = list(snapshot.records)
         for expected_page in range(2, total_pages + 1):
             self._click_next_page(frame)
-            frame, next_snapshot = self._wait_for_page(
-                expected_page,
-                start_date,
-                end_date,
-            )
+            frame, next_snapshot = self._wait_for_page(expected_page)
             if next_snapshot.total_pages != total_pages:
                 raise CoCreationPageReadError(
                     "读取期间共创订单页数发生变化，已停止导入以避免遗漏或重复。"
@@ -244,15 +211,13 @@ class CoCreationBrowserSession:
         self.last_read_page_count = total_pages
         return records
 
-    def _read_selected_snapshot(self, start_date: date, end_date: date):
+    def _read_current_snapshot(self):
         candidates = [
             (frame, CoCreationPageSnapshot.from_payload(frame.evaluate(_READ_VISIBLE_TABLES_SCRIPT)))
             for frame in self._page.frames
         ]
-        snapshot = select_recent_two_day_snapshot(
-            [candidate_snapshot for _, candidate_snapshot in candidates],
-            start_date,
-            end_date,
+        snapshot = select_current_query_snapshot(
+            candidate_snapshot for _, candidate_snapshot in candidates
         )
         for frame, candidate_snapshot in candidates:
             if candidate_snapshot is snapshot:
@@ -266,10 +231,10 @@ class CoCreationBrowserSession:
                 "未找到可用的“下一页”分页按钮，已停止读取以避免漏读订单。"
             )
 
-    def _wait_for_page(self, expected_page: int, start_date: date, end_date: date):
+    def _wait_for_page(self, expected_page: int):
         for _ in range(30):
             self._page.wait_for_timeout(200)
-            frame, snapshot = self._read_selected_snapshot(start_date, end_date)
+            frame, snapshot = self._read_current_snapshot()
             if snapshot.current_page == expected_page:
                 return frame, snapshot
         raise CoCreationPageReadError(
@@ -293,34 +258,30 @@ class CoCreationBrowserSession:
                 pass
 
 
-def select_recent_two_day_snapshot(
+def select_current_query_snapshot(
     snapshots: Iterable[CoCreationPageSnapshot],
-    start_date: date,
-    end_date: date,
 ) -> CoCreationPageSnapshot:
-    """Choose the visible table that proves it is scoped to the requested dates."""
-    expected_dates = {start_date.isoformat(), end_date.isoformat()}
-    candidates = [
-        snapshot
-        for snapshot in snapshots
-        if expected_dates.issubset(set(snapshot.visible_dates))
-    ]
-    matching_tables = [snapshot for snapshot in candidates if snapshot.table_found]
+    """Choose the readable order table without imposing a date range."""
+    matching_tables = [snapshot for snapshot in snapshots if snapshot.table_found]
     if matching_tables:
-        return max(matching_tables, key=lambda snapshot: len(snapshot.records))
+        return max(
+            matching_tables,
+            key=lambda snapshot: (
+                snapshot.current_page is not None and snapshot.total_pages is not None,
+                len(snapshot.records),
+            ),
+        )
     raise CoCreationPageReadError(
-        "未确认共创页面的日期范围。请在待发货订单页手动选择"
-        f" {start_date.isoformat()} 至 {end_date.isoformat()} 并点击查询，再读取。"
+        "未找到可读取的共创待发货订单表。请在共创页完成任意需要的查询，"
+        "确认结果位于第一页后再读取。"
     )
 
 
-def select_recent_two_day_records(
+def select_current_query_records(
     snapshots: Iterable[CoCreationPageSnapshot],
-    start_date: date,
-    end_date: date,
 ) -> list[dict[str, str]]:
     """Compatibility helper for callers that only need the current page rows."""
-    return list(select_recent_two_day_snapshot(snapshots, start_date, end_date).records)
+    return list(select_current_query_snapshot(snapshots).records)
 
 
 def _positive_int_or_none(value: object) -> int | None:
@@ -431,7 +392,6 @@ _READ_VISIBLE_TABLES_SCRIPT = r"""
 }
 """
 
-
 _CLICK_NEXT_PAGE_SCRIPT = r"""
 () => {
   const clean = (value) => String(value || '').replace(/\s+/g, '').trim();
@@ -453,8 +413,6 @@ _CLICK_NEXT_PAGE_SCRIPT = r"""
   return true;
 }
 """
-
-
 _CLICK_PENDING_SHIPPING_MENU_SCRIPT = r"""
 (options) => {
   const clean = (value) => String(value || '').replace(/\s+/g, '').trim();
@@ -476,36 +434,5 @@ _CLICK_PENDING_SHIPPING_MENU_SCRIPT = r"""
   if (clickExact('待发货订单')) return 'pending_shipping_clicked';
   if (options && options.allow_parent && clickExact('代发订单')) return 'drop_ship_expanded';
   return 'not_found';
-}
-"""
-
-
-_SET_RECENT_DATE_QUERY_SCRIPT = r"""
-(range) => {
-  const clean = (value) => String(value || '').replace(/\s+/g, '').trim();
-  const isVisible = (element) => {
-    const style = window.getComputedStyle(element);
-    const rect = element.getBoundingClientRect();
-    return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
-  };
-  const form = document.querySelector('form[name="searchForm"]');
-  if (!form) return { query_clicked: false };
-  const dateInputs = Array.from(form.querySelectorAll('input')).filter((input) =>
-    isVisible(input) && (/^\d{4}-\d{2}-\d{2}$/.test(clean(input.value)) || input.type === 'date')
-  );
-  if (dateInputs.length < 2) return { query_clicked: false };
-  const setValue = (input, value) => {
-    const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-    descriptor.set.call(input, value);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-  setValue(dateInputs[0], range.start);
-  setValue(dateInputs[1], range.end);
-  const query = Array.from(form.querySelectorAll('a, button, input[type="button"], input[type="submit"]'))
-    .find((element) => isVisible(element) && clean(element.innerText || element.value || element.textContent) === '查询');
-  if (!query) return { query_clicked: false };
-  query.click();
-  return { query_clicked: true };
 }
 """

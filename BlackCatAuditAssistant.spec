@@ -42,6 +42,19 @@ a = Analysis(
     excludes=[],
     noarchive=False,
 )
+
+# PyInstaller resolves transitive DLLs through PATH. The Codex desktop runtime
+# exposes its own Poppler/ICU binaries there; bundling those environment-only
+# DLLs shadows Windows ICU and prevents PySide6.QtWidgets from loading.
+def is_environment_only_binary(entry):
+    source = str(entry[1]).replace("\\", "/").lower()
+    return "/.cache/codex-runtimes/" in source
+
+
+a.binaries = [
+    entry for entry in a.binaries
+    if not is_environment_only_binary(entry)
+]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,

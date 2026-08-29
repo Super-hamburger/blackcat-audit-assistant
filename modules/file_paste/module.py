@@ -15,5 +15,6 @@ def run(context):
         open_after=open_after,
         progress_callback=context.get("progress_callback"),
         control=context.get("conversion_control"),
+        sender_source_path=context.get("sender_source_path"),
     )
     return ModuleResult(ok=True, message="文件粘贴完成", data=result)

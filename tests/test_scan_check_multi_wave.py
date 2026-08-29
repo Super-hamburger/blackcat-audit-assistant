@@ -103,13 +103,24 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
     def create_service(self):
         return ScanCheckService(state_store=ScanCheckStateStore(self.state_path))
 
-    def test_duplicate_order_number_requires_wave_selection(self):
+    def add_legacy_wave(self, service, source_path, wave_name):
+        legacy_state_path = self.root / "legacy" / f"wave-{len(service.waves)}.json"
+        legacy_service = ScanCheckService(
+            state_store=ScanCheckStateStore(legacy_state_path)
+        )
+        legacy_summary = legacy_service.load_excel(source_path, wave_name=wave_name)
+        legacy_wave_id = legacy_summary["import_result"]["created_wave_id"]
+        service.waves[legacy_wave_id] = legacy_service.waves[legacy_wave_id]
+        service.current_wave_id = legacy_wave_id
+        service._persist("测试兼容旧版重复波次")
+        return legacy_wave_id
+
+    def test_legacy_duplicate_order_number_requires_wave_selection(self):
         first_path = self.create_excel("first.xlsx", [["SO-100", "SKU-A", 1, "商品 A"]])
         second_path = self.create_excel("second.xlsx", [["SO-100", "SKU-B", 1, "商品 B"]])
         service = self.create_service()
         first_summary = service.load_excel(first_path, wave_name="第一波")
-        second_summary = service.load_excel(second_path, wave_name="第二波")
-        second_wave_id = second_summary["waves"][-1]["wave_id"]
+        second_wave_id = self.add_legacy_wave(service, second_path, "第二波")
 
         service.start()
         selection = service.scan("SO-100")
@@ -170,36 +181,32 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
         self.assertFalse(restored.confirm_current_item("SKU-B")["release_ready"])
         self.assertTrue(restored.confirm_current_item("SKU-C")["release_ready"])
 
-    def test_same_file_imported_twice_has_unique_default_wave_names_and_choices(self):
+    def test_same_file_imported_twice_ignores_the_second_import(self):
         source_path = self.create_excel("same.xlsx", [["SO-101", "SKU-A", 1, "商品 A"]])
         service = self.create_service()
 
-        service.load_excel(source_path)
-        service.load_excel(source_path)
+        first_summary = service.load_excel(source_path)
+        second_summary = service.load_excel(source_path)
 
         waves = service.summary()["waves"]
-        self.assertEqual(len(waves), 2)
-        self.assertNotEqual(waves[0]["name"], waves[1]["name"])
-        for wave in waves:
-            self.assertIn("same.xlsx", wave["name"])
-            self.assertIn(wave["imported_at"], wave["name"])
+        self.assertEqual(len(waves), 1)
+        self.assertEqual(
+            first_summary["import_result"]["created_wave_id"],
+            waves[0]["wave_id"],
+        )
+        self.assertEqual(second_summary["import_result"]["status"], "duplicate_only")
+        self.assertFalse(second_summary["import_result"]["wave_created"])
+        self.assertEqual(second_summary["import_result"]["imported_order_count"], 0)
+        self.assertEqual(
+            second_summary["import_result"]["ignored_duplicate_order_count"],
+            1,
+        )
 
         service.start()
         selection = service.scan("SO-101")
 
-        self.assertEqual(selection["status"], "wave_selection_required")
-        self.assertEqual(
-            [choice["name"] for choice in selection["wave_choices"]],
-            [wave["name"] for wave in waves],
-        )
-        self.assertEqual(
-            [choice["wave_number"] for choice in selection["wave_choices"]],
-            [1, 2],
-        )
-        self.assertEqual(
-            [choice["order_count"] for choice in selection["wave_choices"]],
-            [1, 1],
-        )
+        self.assertEqual(selection["status"], "order_selected")
+        self.assertEqual([item["sku"] for item in selection["items"]], ["SKU-A"])
 
     def test_manual_confirmation_then_marking_remains_release_eligible(self):
         source_path = self.create_excel("manual.xlsx", [["SO-200", "SKU-M", 1, "商品 M"]])
@@ -1224,13 +1231,12 @@ class ScanCheckMultiWaveTest(unittest.TestCase):
             for log in restored.summary()["recent_logs"]
         ))
 
-    def test_duplicate_order_wave_selection_log_is_persisted_immediately(self):
+    def test_legacy_duplicate_order_wave_selection_log_is_persisted_immediately(self):
         first_path = self.create_excel("duplicate-first.xlsx", [["SO-1136", "SKU-A", 1, "商品 A"]])
         second_path = self.create_excel("duplicate-second.xlsx", [["SO-1136", "SKU-B", 1, "商品 B"]])
         service = self.create_service()
         service.load_excel(first_path, wave_name="重复第一波")
-        second_summary = service.load_excel(second_path, wave_name="重复第二波")
-        second_wave_id = second_summary["waves"][-1]["wave_id"]
+        second_wave_id = self.add_legacy_wave(service, second_path, "重复第二波")
         service.start()
         selection = service.scan("SO-1136")
         self.assertEqual(selection["status"], "wave_selection_required")

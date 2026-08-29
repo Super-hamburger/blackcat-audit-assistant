@@ -1,12 +1,11 @@
 import unittest
-from datetime import date
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from modules.scan_check.co_creation_browser import (
     CoCreationBrowserSession,
     CoCreationPageReadError,
     CoCreationPageSnapshot,
-    select_recent_two_day_records,
+    select_current_query_records,
 )
 
 
@@ -36,36 +35,37 @@ class FakePaginationFrame:
 
 
 class CoCreationBrowserSnapshotTest(unittest.TestCase):
-    def test_uses_only_a_table_that_visibly_has_the_requested_two_dates(self):
+    def test_reads_a_table_with_any_visible_date_range(self):
         ignored = CoCreationPageSnapshot.from_payload({
-            "visible_dates": ["2026-07-30", "2026-07-31"],
-            "records": [{"出库单号": "old", "SKU": "OLD"}],
+            "visible_dates": ["2026-08-29", "2026-08-30"],
         })
         expected = CoCreationPageSnapshot.from_payload({
-            "visible_dates": ["2026-07-31", "2026-08-01"],
+            "visible_dates": ["2025-01-01", "2026-08-30"],
             "records": [{"出库单号": "390699098392", "SKU": "SKU-ONE", "数量": "1", "状态": "待发货"}],
         })
 
-        records = select_recent_two_day_records(
-            [ignored, expected], date(2026, 7, 31), date(2026, 8, 1)
-        )
+        records = select_current_query_records([ignored, expected])
 
         self.assertEqual(records, [dict(expected.records[0])])
 
-    def test_rejects_when_the_visible_date_range_does_not_match(self):
+    def test_reads_a_table_when_no_visible_dates_are_present(self):
         snapshot = CoCreationPageSnapshot.from_payload({
-            "visible_dates": ["2026-07-30", "2026-07-31"],
             "records": [{"出库单号": "390699098392"}],
         })
 
-        with self.assertRaisesRegex(CoCreationPageReadError, "日期范围"):
-            select_recent_two_day_records([snapshot], date(2026, 7, 31), date(2026, 8, 1))
+        self.assertEqual(
+            select_current_query_records([snapshot]),
+            [{"出库单号": "390699098392"}],
+        )
+
+    def test_rejects_when_no_order_table_is_available(self):
+        with self.assertRaisesRegex(CoCreationPageReadError, "未找到可读取"):
+            select_current_query_records([CoCreationPageSnapshot.from_payload({})])
 
     def test_reads_every_page_by_clicking_only_the_next_page_control(self):
         payloads = [
             {
                 "table_found": True,
-                "visible_dates": ["2026-07-31", "2026-08-01"],
                 "pagination": {"current_page": page, "total_pages": 3, "total_records": 897},
                 "records": [{"出库单号": f"3906990983{page}", "SKU": f"SKU-{page}", "数量": "1", "状态": "待发货"}],
             }
@@ -76,7 +76,7 @@ class CoCreationBrowserSnapshotTest(unittest.TestCase):
         session._context = object()
         session._page = page
 
-        records = session.read_recent_two_days(date(2026, 7, 31), date(2026, 8, 1))
+        records = session.read_current_query()
 
         self.assertEqual([record["SKU"] for record in records], ["SKU-1", "SKU-2", "SKU-3"])
         self.assertEqual(page.frames[0].next_clicks, 2)
@@ -85,7 +85,6 @@ class CoCreationBrowserSnapshotTest(unittest.TestCase):
     def test_refuses_to_read_from_the_second_page_to_avoid_a_partial_import(self):
         page = FakePaginationPage([{
             "table_found": True,
-            "visible_dates": ["2026-07-31", "2026-08-01"],
             "pagination": {"current_page": 2, "total_pages": 3, "total_records": 897},
             "records": [{"出库单号": "390699098392", "SKU": "SKU-ONE", "数量": "1", "状态": "待发货"}],
         }])
@@ -94,25 +93,37 @@ class CoCreationBrowserSnapshotTest(unittest.TestCase):
         session._page = page
 
         with self.assertRaisesRegex(CoCreationPageReadError, "第一页"):
-            session.read_recent_two_days(date(2026, 7, 31), date(2026, 8, 1))
+            session.read_current_query()
 
-    def test_navigation_reuses_only_the_pending_shipping_list_and_date_query(self):
+    def test_stops_if_total_pages_change_while_reading(self):
+        page = FakePaginationPage([
+            {
+                "table_found": True,
+                "pagination": {"current_page": 1, "total_pages": 3, "total_records": 897},
+                "records": [{"出库单号": "390699098391", "SKU": "SKU-1"}],
+            },
+            {
+                "table_found": True,
+                "pagination": {"current_page": 2, "total_pages": 4, "total_records": 898},
+                "records": [{"出库单号": "390699098392", "SKU": "SKU-2"}],
+            },
+        ])
+        session = CoCreationBrowserSession()
+        session._context = object()
+        session._page = page
+
+        with self.assertRaisesRegex(CoCreationPageReadError, "页数发生变化"):
+            session.read_current_query()
+        self.assertEqual(page.frames[0].next_clicks, 1)
+        self.assertEqual(session.last_read_page_count, 0)
+
+    def test_navigation_reaches_pending_shipping_without_changing_query(self):
         session = CoCreationBrowserSession()
         session._context = object()
         session._page = object()
-        expected_frame = object()
+        expected_frame = MagicMock()
         session._find_order_table_frame = MagicMock(return_value=expected_frame)
-        with patch.object(
-            session,
-            "_apply_recent_date_query",
-            return_value=True,
-        ) as apply_query:
-            result = session.navigate_to_pending_shipping(
-                date(2026, 7, 31), date(2026, 8, 1)
-            )
+        result = session.navigate_to_pending_shipping()
 
         self.assertTrue(result.reached_pending_shipping)
-        self.assertTrue(result.date_query_triggered)
-        apply_query.assert_called_once_with(
-            expected_frame, date(2026, 7, 31), date(2026, 8, 1)
-        )
+        expected_frame.evaluate.assert_not_called()

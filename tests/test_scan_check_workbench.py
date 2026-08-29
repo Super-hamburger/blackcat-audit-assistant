@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 from openpyxl import Workbook
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from modules.scan_check.module import ScanCheckService
 from modules.scan_check.state_store import ScanCheckStateStore
@@ -192,7 +192,7 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             )
             window = self.make_window_with_service(service)
             browser = MagicMock()
-            browser.read_recent_two_days.return_value = [
+            browser.read_current_query.return_value = [
                 {"出库单号": "390699098392", "SKU": "SKU-ONE", "数量": 1, "状态": "待发货"},
                 {"出库单号": "390699098393", "SKU": "SKU-TWO", "数量": 2, "状态": "待发货"},
             ]
@@ -204,7 +204,7 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             with patch("ui.main_window.show_info"):
                 window.read_scan_co_creation_page()
 
-            browser.read_recent_two_days.assert_called_once()
+            browser.read_current_query.assert_called_once_with()
             self.assertFalse(browser.method_calls and any(
                 call[0] in {"click", "fill", "download", "export", "update"}
                 for call in browser.method_calls
@@ -214,6 +214,93 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
             self.assertEqual(summary["waves"][0]["source_kind"], "co_creation")
             self.assertEqual(summary["waves"][0]["excluded_order_count"], 1)
             self.assertEqual(window.scan_status_badge.text(), "● 共创单件波次已读取")
+
+    def test_opening_co_creation_does_not_apply_a_date_range(self):
+        window = self.make_window()
+        browser = MagicMock()
+        browser.open.return_value.reached_pending_shipping = True
+        window.scan_co_creation_browser = browser
+        window.play_click_sound = lambda: None
+
+        with patch("ui.main_window.show_info") as info:
+            window.open_scan_co_creation_browser()
+
+        browser.open.assert_called_once_with()
+        button_texts = {button.text() for button in window.findChildren(QPushButton)}
+        self.assertIn("打开共创待发货页", button_texts)
+        self.assertIn("读取当前查询结果", button_texts)
+        self.assertNotIn("打开共创（最近2天）", button_texts)
+        self.assertIn("日期范围不受软件限制", info.call_args.args[2])
+        self.assertNotIn("最近两天", info.call_args.args[2])
+        self.assertEqual(
+            window.scan_current_result.text(),
+            "请在共创页面完成所需查询，并回到第一页",
+        )
+
+    def test_excel_reimport_reports_ignored_orders_without_stopping_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_path = self.create_excel(root, "repeat.xlsx", [
+                ["SO-REPEAT", "SKU-REPEAT", 1, "重复商品"],
+            ])
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_excel(source_path)
+            service.start()
+            window = self.make_window_with_service(service)
+            window.play_click_sound = lambda: None
+            window.play_error_sound = lambda: None
+            window.sound_engine.play_import = lambda: None
+
+            with (
+                patch(
+                    "ui.main_window.QFileDialog.getOpenFileName",
+                    return_value=(str(source_path), "Excel 文件 (*.xlsx *.xlsm)"),
+                ),
+                patch("ui.main_window.show_info") as info,
+            ):
+                window.choose_scan_excel()
+
+            summary = service.summary()
+            self.assertEqual(summary["wave_count"], 1)
+            self.assertTrue(summary["active"])
+            self.assertEqual(window.scan_status_badge.text(), "● 验单中")
+            self.assertIn("已自动忽略 1 个", window.scan_current_result.text())
+            self.assertIn("未新增 Excel 波次", info.call_args.args[2])
+            self.assertIn("已自动忽略 1 个", info.call_args.args[2])
+
+    def test_co_creation_reimport_reports_duplicates_separately_from_rule_exclusions(self):
+        with tempfile.TemporaryDirectory() as root:
+            records = [
+                {"出库单号": "390699098392", "SKU": "SKU-ONE", "数量": 1, "状态": "待发货"},
+                {"出库单号": "390699098393", "SKU": "SKU-TWO", "数量": 2, "状态": "待发货"},
+            ]
+            service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
+            )
+            service.load_co_creation_rows(records)
+            service.start()
+            window = self.make_window_with_service(service)
+            browser = MagicMock()
+            browser.read_current_query.return_value = records
+            browser.last_read_page_count = 1
+            window.scan_co_creation_browser = browser
+            window.play_click_sound = lambda: None
+            window.play_error_sound = lambda: None
+            window.sound_engine.play_import = lambda: None
+
+            with patch("ui.main_window.show_info") as info:
+                window.read_scan_co_creation_page()
+
+            summary = service.summary()
+            self.assertEqual(summary["wave_count"], 1)
+            self.assertTrue(summary["active"])
+            self.assertEqual(window.scan_status_badge.text(), "● 验单中")
+            self.assertIn("已自动忽略 1 个", window.scan_current_result.text())
+            self.assertIn("按规则排除 1 个", window.scan_current_result.text())
+            self.assertIn("未建立新的本机验单波次", info.call_args.args[2])
+            self.assertIn("已自动忽略 1 个", info.call_args.args[2])
+            self.assertIn("已安全排除 1 个", info.call_args.args[2])
 
     def test_scanning_order_renders_all_confirmable_skus_from_continued_rows(self):
         with tempfile.TemporaryDirectory() as root:
@@ -703,7 +790,14 @@ class ScanCheckWorkbenchTest(unittest.TestCase):
                 state_store=ScanCheckStateStore(Path(root) / "scan-state.json")
             )
             service.load_excel(first_path)
-            service.load_excel(second_path)
+            legacy_service = ScanCheckService(
+                state_store=ScanCheckStateStore(Path(root) / "legacy-state.json")
+            )
+            legacy_summary = legacy_service.load_excel(second_path)
+            legacy_wave_id = legacy_summary["import_result"]["created_wave_id"]
+            service.waves[legacy_wave_id] = legacy_service.waves[legacy_wave_id]
+            service.current_wave_id = legacy_wave_id
+            service._persist("测试兼容旧版重复波次")
             service.start()
             window = self.make_window_with_service(service)
             window.play_scan_success_sound = lambda: None

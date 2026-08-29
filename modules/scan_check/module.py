@@ -2,7 +2,7 @@ from collections import deque
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -186,6 +186,9 @@ class ScanCheckService:
         if columns["order"] is None or columns["sku"] is None:
             raise ValueError("未识别到出库单号列或 SKU 列，请检查 Excel 表头。")
 
+        existing_order_keys = self._existing_order_keys()
+        duplicate_order_keys = set()
+        duplicate_row_count = 0
         orders = {}
         source_headers = list(rows[header_index])
         eligible_rows = []
@@ -210,6 +213,10 @@ class ScanCheckService:
             order_key = normalize_code(order)
             sku_key = normalize_code(sku)
             if not order_key or not sku_key:
+                continue
+            if order_key in existing_order_keys:
+                duplicate_order_keys.add(order_key)
+                duplicate_row_count += 1
                 continue
 
             source_row = list(row) + [None] * (source_column_count - len(row))
@@ -239,6 +246,12 @@ class ScanCheckService:
                 if not items[sku_key].product_name and name:
                     items[sku_key].product_name = name
 
+        if not orders and duplicate_order_keys:
+            return self._summary_with_import_result(
+                source_kind="excel",
+                ignored_duplicate_order_count=len(duplicate_order_keys),
+                ignored_duplicate_row_count=duplicate_row_count,
+            )
         if not orders:
             raise ValueError("Excel 中没有可用的出库单号和 SKU 数据。")
 
@@ -270,9 +283,14 @@ class ScanCheckService:
         self.paused = False
         self._append_log("", "", f"已导入波次：{wave.name}")
         self._persist("新增 Excel 波次")
-        return self.summary()
+        return self._summary_with_import_result(
+            source_kind="excel",
+            wave=wave,
+            ignored_duplicate_order_count=len(duplicate_order_keys),
+            ignored_duplicate_row_count=duplicate_row_count,
+        )
 
-    def load_co_creation_rows(self, records, *, start_date, end_date):
+    def load_co_creation_rows(self, records):
         """Create a local scan wave from a read-only Co-creation page snapshot.
 
         The source adapter may only supply rows already visible in the operator's
@@ -282,15 +300,14 @@ class ScanCheckService:
         blocked = self._blocked_persist_mutation()
         if blocked:
             return blocked
-        start = self._parse_source_date(start_date, "开始日期")
-        end = self._parse_source_date(end_date, "结束日期")
-        if start > end:
-            raise ValueError("共创读取的开始日期不能晚于结束日期。")
 
         batch = filter_single_item_pending_orders(records)
         if not batch.accepted_rows:
-            raise ValueError("共创最近两天没有可用的单件待发货订单。")
+            raise ValueError("共创当前查询结果没有可用的单件待发货订单。")
 
+        existing_order_keys = self._existing_order_keys()
+        duplicate_order_keys = set()
+        duplicate_row_count = 0
         orders = {}
         eligible_rows = []
         pending_row_indexes_by_key = {}
@@ -299,6 +316,10 @@ class ScanCheckService:
             sku_key = normalize_code(source_row.sku)
             if not order_key or not sku_key:
                 raise ValueError("共创读取到的单件订单缺少出库单号或 SKU。")
+            if order_key in existing_order_keys:
+                duplicate_order_keys.add(order_key)
+                duplicate_row_count += 1
+                continue
             source_row_index = len(eligible_rows)
             eligible_rows.append(source_row.to_source_row())
             pending_row_indexes_by_key[(order_key, sku_key)] = deque([source_row_index])
@@ -316,13 +337,20 @@ class ScanCheckService:
                 "row_numbers": [source_row.source_row_number],
             }
 
+        if not orders:
+            return self._summary_with_import_result(
+                source_kind="co_creation",
+                ignored_duplicate_order_count=len(duplicate_order_keys),
+                ignored_duplicate_row_count=duplicate_row_count,
+                excluded_order_count=len(batch.excluded_orders),
+            )
+
         imported_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
         wave_token = uuid4().hex[:8]
-        date_label = f"{start.isoformat()} 至 {end.isoformat()}"
         wave = ScanWave(
             wave_id=f"{imported_at}-{wave_token}",
-            name=f"共创待发货订单（{date_label}）· {wave_token}",
-            source_path=f"共创网站（只读）· {date_label}",
+            name=f"共创待发货订单（当前查询结果）· {wave_token}",
+            source_path="共创网站（只读）· 当前查询结果",
             imported_at=imported_at,
             orders=orders,
             source_headers=list(CO_CREATION_SOURCE_HEADERS),
@@ -340,14 +368,13 @@ class ScanCheckService:
         self.paused = False
         self._append_log("", "", f"已读取共创单件波次：{wave.name}")
         self._persist("读取共创待发货订单")
-        return self.summary()
-
-    @staticmethod
-    def _parse_source_date(value, label):
-        try:
-            return date.fromisoformat(str(value).strip())
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"共创读取的{label}无效。") from error
+        return self._summary_with_import_result(
+            source_kind="co_creation",
+            wave=wave,
+            ignored_duplicate_order_count=len(duplicate_order_keys),
+            ignored_duplicate_row_count=duplicate_row_count,
+            excluded_order_count=len(batch.excluded_orders),
+        )
 
     def start(self):
         blocked = self._blocked_persist_mutation()
@@ -636,6 +663,54 @@ class ScanCheckService:
             "last_persist_error": self.last_persist_error,
             "persist_failed": self.persist_failed,
         }
+
+    def _existing_order_keys(self):
+        return {
+            order_key
+            for wave in self.waves.values()
+            for order_key in wave.orders
+        }
+
+    def _summary_with_import_result(
+        self,
+        *,
+        source_kind,
+        wave=None,
+        ignored_duplicate_order_count=0,
+        ignored_duplicate_row_count=0,
+        excluded_order_count=0,
+    ):
+        summary = self.summary()
+        imported_order_count = len(wave.orders) if wave else 0
+        imported_sku_count = (
+            sum(len(order["items"]) for order in wave.orders.values())
+            if wave
+            else 0
+        )
+        imported_row_count = len(wave.eligible_rows) if wave else 0
+        duplicate_order_count = max(int(ignored_duplicate_order_count), 0)
+        duplicate_row_count = max(int(ignored_duplicate_row_count), 0)
+        if wave is None:
+            status = "duplicate_only"
+        elif duplicate_order_count:
+            status = "partial"
+        else:
+            status = "created"
+        summary["import_result"] = {
+            "source_kind": source_kind,
+            "status": status,
+            "wave_created": wave is not None,
+            "wave_id": wave.wave_id if wave else "",
+            "created_wave_id": wave.wave_id if wave else "",
+            "source_order_count": imported_order_count + duplicate_order_count,
+            "imported_order_count": imported_order_count,
+            "imported_sku_count": imported_sku_count,
+            "imported_row_count": imported_row_count,
+            "ignored_duplicate_order_count": duplicate_order_count,
+            "ignored_duplicate_row_count": duplicate_row_count,
+            "excluded_order_count": max(int(excluded_order_count), 0),
+        }
+        return summary
 
     def unmatched_source_rows(self):
         wave = self._display_wave()
