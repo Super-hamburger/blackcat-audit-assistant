@@ -151,6 +151,7 @@ def run_self_test(output_path=None):
                 excel_path = temp_dir / "sample_one_piece.xlsx"
                 sender_excel_path = temp_dir / "sample_sender_phone.xlsx"
                 excel_output_dir = temp_dir / "excel_output"
+                sample_recipient = "検証用" + "あ" * 8 + " " + "い" * 4 + "う"
 
                 wb = Workbook()
                 ws = wb.active
@@ -159,7 +160,7 @@ def run_self_test(output_path=None):
                     "州", "城市", "地址", "地址2", "收件公司", "收件邮编", "数量", "货架", "客户编号",
                 ])
                 ws.append([
-                    "SELFTEST001", "SKU001", "宅急便", "山田太郎", "0312345678",
+                    "SELFTEST001", "SKU001", "宅急便", sample_recipient, "0312345678",
                     "東京都", "新宿区", "西新宿1-1-1", "101", "SelfTest", "1600023", 1, "1-1", "12027",
                 ])
                 wb.save(excel_path)
@@ -175,7 +176,7 @@ def run_self_test(output_path=None):
                     "ご依頼主電話番号",
                 ])
                 sender_ws.append([
-                    "SELFTEST001", "0312345678", "1600023", "山田太郎", "08000000001",
+                    "SELFTEST001", "0312345678", "1600023", sample_recipient[:16], "08000000001",
                 ])
                 sender_wb.save(sender_excel_path)
                 sender_wb.close()
@@ -189,10 +190,12 @@ def run_self_test(output_path=None):
                 excel_data = excel_result.data or {}
                 excel_output = Path(excel_data.get("output_path", ""))
                 requester_phone_ok = False
+                recipient_name_ok = False
                 if excel_output.exists():
                     output_wb = load_workbook(excel_output, data_only=True)
                     try:
                         requester_phone_ok = output_wb.active["T2"].value == "08000000001"
+                        recipient_name_ok = output_wb.active["P2"].value == sample_recipient
                     finally:
                         output_wb.close()
                 record(
@@ -203,6 +206,7 @@ def run_self_test(output_path=None):
                     and excel_data.get("address_overflow_count") == 0
                     and excel_data.get("quantity_issue_count") == 0
                     and requester_phone_ok
+                    and recipient_name_ok
                     and excel_output.exists(),
                     excel_result.message,
                 )

@@ -306,6 +306,36 @@ def canonical_recipient(value):
     return re.sub(r"\s+", "", text)
 
 
+def recipient_names_match(primary_value, sender_value):
+    primary = norm(primary_value)
+    sender = norm(sender_value)
+    primary_name = canonical_recipient(primary)
+    sender_name = canonical_recipient(sender)
+    if not primary_name or not sender_name:
+        return False
+    if primary_name == sender_name:
+        return True
+
+    # Some sender exports cap names at 16 full-width / 32 half-width units.
+    # Only accept the exact maximal CP932 prefix; retain the full source name.
+    capacity = 32
+    try:
+        if len(primary.encode("cp932")) <= capacity or len(sender.encode("cp932")) > capacity:
+            return False
+    except UnicodeEncodeError:
+        return False
+    used = 0
+    prefix = []
+    for character in primary:
+        width = len(character.encode("cp932"))
+        if used + width > capacity:
+            break
+        prefix.append(character)
+        used += width
+    # Normalization must not change a split half-width voiced kana's identity.
+    return sender == "".join(prefix) and primary_name.startswith(sender_name)
+
+
 def row_has_data(row):
     return any(norm(cell.value) for cell in row)
 
@@ -445,8 +475,6 @@ def merge_requester_phones(records, sender_records):
         sender_delivery_phone = canonical_phone(sender["delivery_phone"])
         primary_postal = canonical_postal(record["postal"])
         sender_postal = canonical_postal(sender["postal"])
-        primary_recipient = canonical_recipient(record["recipient"])
-        sender_recipient = canonical_recipient(sender["recipient"])
         if (
             not record.get("phone_is_text", True)
             or not sender.get("delivery_phone_is_text", True)
@@ -457,11 +485,7 @@ def merge_requester_phones(records, sender_records):
             phone_mismatch.add(key)
         if not primary_postal or not sender_postal or primary_postal != sender_postal:
             postal_mismatch.add(key)
-        if (
-            not primary_recipient
-            or not sender_recipient
-            or primary_recipient != sender_recipient
-        ):
+        if not recipient_names_match(record["recipient"], sender["recipient"]):
             recipient_mismatch.add(key)
 
     problems = []

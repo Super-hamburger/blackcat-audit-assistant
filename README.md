@@ -20,6 +20,8 @@ Set-Location D:\AI_Workspace\project-blackcat-audit-assistant
 
 ## 运行
 
+2026-09-08 本机文件粘贴修复位于 `codex/file-paste-recipient-truncation-20260908` 分支。辅助表姓名在长度上限截短且其他身份字段一致时，成品保留主表完整姓名。该源码修复尚未替换正式 v5.0.4 EXE，也未发布远程更新。研究和验证记录位于外层 `docs/research/2026-09-08-file-paste-recipient-truncation.md` 与 `docs/validation/2026-09-08-file-paste-recipient-truncation.md`。
+
 ~~~powershell
 Set-Location D:\AI_Workspace\project-blackcat-audit-assistant\blackcat-audit-assistant-development
 python -B app.py

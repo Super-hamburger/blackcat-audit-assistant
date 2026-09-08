@@ -605,6 +605,128 @@ class UploadConverterTest(unittest.TestCase):
 
             self.assertEqual(list(Path(temp_dir).glob(".*.tmp.xlsx")), [])
 
+    def test_sender_source_accepts_capacity_truncation_and_preserves_full_names(self):
+        cases = [
+            ("試" * 11 + " " + "験" * 4 + "所", "試" * 11 + " " + "験" * 4),
+            ("試" * 4 + " " + "験" * 11 + "ん", "試" * 4 + " " + "験" * 11),
+            ("試" * 16 + "験", "試" * 16),
+            ("A" * 32 + "B", "A" * 32),
+            ("試" * 15 + "AB" + "験", "試" * 15 + "AB"),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            rows = []
+            sender_rows = []
+            expected = {}
+            for index, (full_name, sender_name) in enumerate(cases, 1):
+                row = self.one_piece_row(f"REF-{index}", "SKU-1", 1, f"1-{index}")
+                row["收件人"] = full_name
+                rows.append(row)
+                sender = self.sender_row(row, f"0800000000{index}")
+                sender["お届け先名"] = sender_name
+                sender_rows.append(sender)
+                expected[row["参考单号"]] = (full_name, sender["ご依頼主電話番号"])
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, rows)
+            sender_path = self.create_sender_source_for(source_path, list(reversed(sender_rows)))
+            result = UploadConverter().convert(
+                source_path, Path(temp_dir) / "output", open_after=False,
+                sender_source_path=sender_path,
+            )
+            self.assertEqual(result["row_count"], len(cases))
+            self.assertEqual(result["phone_merge_count"], len(cases))
+            for output_path in result["output_paths"]:
+                with self.subTest(output=Path(output_path).name):
+                    book = load_workbook(output_path, data_only=True)
+                    try:
+                        actual = {
+                            values[0]: (values[15], values[19])
+                            for values in book.active.iter_rows(min_row=2, values_only=True)
+                            if values[0]
+                        }
+                        self.assertEqual(actual, expected)
+                    finally:
+                        book.close()
+
+    def test_sender_source_rejects_unproven_name_prefixes(self):
+        cases = [
+            ("試" * 17, "試" * 15),
+            ("試" * 18, "試" * 17),
+            ("試" * 17, "試" * 15 + "別"),
+            ("試" * 16, "試" * 17),
+            ("試" * 16, "試" * 15),
+            ("A" * 33, "A" * 16),
+            ("A" * 33, "A" * 31),
+            ("試" * 15 + "ABZ", "試" * 15),
+            ("試" * 16 + "😀", "試" * 16),
+            ("試" * 17, "試" * 8 + " " + "試" * 8),
+            ("A" * 31 + "ｶﾞ", "A" * 31 + "ｶ"),
+            ("試" * 17, ""),
+            ("", "試" * 16),
+        ]
+        for index, (full_name, sender_name) in enumerate(cases):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as temp_dir:
+                source_path = Path(temp_dir) / "one-piece.xlsx"
+                output_dir = Path(temp_dir) / "output"
+                row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+                row["收件人"] = full_name
+                headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+                self.create_workbook(source_path, headers, [row])
+                sender = self.sender_row(row)
+                sender["お届け先名"] = sender_name
+                sender_path = self.create_sender_source_for(source_path, [sender])
+                with self.assertRaisesRegex(ConversionError, "收件人名不一致"):
+                    UploadConverter().convert(
+                        source_path, output_dir, open_after=False,
+                        sender_source_path=sender_path,
+                    )
+                self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_sender_source_keeps_other_identity_guards_for_truncated_names(self):
+        cases = [
+            ("お届け先電話番号", "09000000000", "收件电话不一致"),
+            ("お届け先郵便番号", "9999999", "收件邮编不一致"),
+            ("ご依頼主電話番号", "", "客服号码为空"),
+        ]
+        for field, value, message in cases:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temp_dir:
+                source_path = Path(temp_dir) / "one-piece.xlsx"
+                output_dir = Path(temp_dir) / "output"
+                row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+                row["收件人"] = "試" * 17
+                headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+                self.create_workbook(source_path, headers, [row])
+                sender = self.sender_row(row)
+                sender["お届け先名"] = "試" * 16
+                sender[field] = value
+                sender_path = self.create_sender_source_for(source_path, [sender])
+                with self.assertRaisesRegex(ConversionError, message):
+                    UploadConverter().convert(
+                        source_path, output_dir, open_after=False,
+                        sender_source_path=sender_path,
+                    )
+                self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_sender_source_retains_complete_name_normalization(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "one-piece.xlsx"
+            row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+            row["收件人"] = "ＡＢＣ　テスト " + "試" * 17
+            headers = ONE_PIECE_HEADERS + ["数量", "货架", "运输方式", "客户编号"]
+            self.create_workbook(source_path, headers, [row])
+            sender = self.sender_row(row)
+            sender["お届け先名"] = "ABCﾃｽﾄ" + "試" * 17
+            sender_path = self.create_sender_source_for(source_path, [sender])
+            result = UploadConverter().convert(
+                source_path, Path(temp_dir) / "output", open_after=False,
+                sender_source_path=sender_path,
+            )
+            book = load_workbook(result["output_path"], data_only=True)
+            try:
+                self.assertEqual(book.active["P2"].value, row["收件人"])
+            finally:
+                book.close()
+
     def test_sender_source_rejects_recipient_identity_conflicts(self):
         cases = [
             ("お届け先電話番号", "09000000000", "收件电话不一致"),
