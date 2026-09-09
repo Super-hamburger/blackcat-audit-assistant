@@ -3,7 +3,7 @@
   "message": "正式版 5.0.5 已正式发布；文件粘贴客服号码、电话邮编格式与标色修复可通过自动更新使用。",
   "manifest_url": "https://super-hamburger.github.io/blackcat-audit-assistant/update_manifest.json",
   "download_url": "https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v5.0.5/BlackCatAuditAssistant_Setup_5.0.5.zip",
-  "package_sha256": "",
+  "package_sha256": "a50a5eca37cdd0377b84ecc7997c87c131d193a8cf77e713005e5ed9809bf98a",
   "mandatory": false,
   "published_at": "2026-09-09T22:40:00+09:00",
   "release_notes": [
