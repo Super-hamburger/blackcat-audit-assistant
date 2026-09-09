@@ -13,7 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RELEASE_ASSET_ENV = "BLACKCAT_RELEASE_ASSET"
 RELEASE_ASSET_NAME = "BlackCatAuditAssistant_Setup_5.0.5.zip"
 RELEASE_ROOT = "BlackCatAuditAssistant"
-EXPECTED_PUBLISHED_AT = "2026-09-08T21:10:00+09:00"
+EXPECTED_PUBLISHED_AT = "2026-09-09T22:40:00+09:00"
 OLD_RELEASE_TEXT = ("尚未上传 GitHub", "自动更新尚不可用")
 
 
