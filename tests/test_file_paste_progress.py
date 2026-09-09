@@ -1,9 +1,20 @@
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from openpyxl import Workbook
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QProgressBar, QPushButton
 
-from modules.file_paste.converter import ConversionCancelled, ConversionControl, ConversionError
+from core.modules.module_registry import ModuleRegistry
+from modules.file_paste.converter import (
+    ConversionCancelled,
+    ConversionControl,
+    ConversionError,
+    ONE_PIECE_REQUIRED_HEADERS,
+    YAMATO_SENDER_HEADERS,
+)
 from ui import main_window
 
 
@@ -351,6 +362,118 @@ class FilePasteProgressTest(unittest.TestCase):
         self.assertTrue(any(level == "ERROR" for level, _ in logs))
         warning.assert_called_once_with(window, "提示", "模拟匹配失败")
 
+    def test_real_phone_validation_reaches_error_dialog_without_recording_success(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            sender_path = Path(temp_dir) / "sender.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            invalid_phone = "080000000001"
+            main_row = {
+                "参考单号": "TEST-UI-PHONE",
+                "SKU": "TEST-SKU",
+                "收件人": "検証用氏名",
+                "收件电话": invalid_phone,
+                "州": "東京都",
+                "城市": "港区",
+                "地址": "検証用住所",
+                "收件邮编": "1050011",
+                "数量": 1,
+                "货架": "1-1",
+                "运输方式": "宅急便",
+                "客户编号": "12029",
+            }
+            sender_row = {
+                "お客様管理番号(内部ID)": main_row["参考单号"],
+                "お届け先電話番号": invalid_phone,
+                "お届け先郵便番号": main_row["收件邮编"],
+                "お届け先名": main_row["收件人"],
+                "ご依頼主電話番号": "08000000001",
+            }
+            for path, headers, row, blank_rows in (
+                (source_path, ONE_PIECE_REQUIRED_HEADERS, main_row, 2),
+                (sender_path, YAMATO_SENDER_HEADERS, sender_row, 0),
+            ):
+                workbook = Workbook()
+                try:
+                    sheet = workbook.active
+                    sheet.append(headers)
+                    for _ in range(blank_rows):
+                        sheet.append([None] * len(headers))
+                    sheet.append([row[header] for header in headers])
+                    workbook.save(path)
+                finally:
+                    workbook.close()
+
+            window = SimpleNamespace(
+                excel_progress_dialog=None,
+                excel_progress_bar=None,
+                excel_progress_status=None,
+                excel_pause_button=None,
+                excel_cancel_button=None,
+                excel_generate_button=Mock(),
+                excel_conversion_cancelled=False,
+                excel_pending_error=None,
+                excel_pending_result=None,
+                add_excel_log=Mock(),
+                play_error_sound=Mock(),
+                handle_excel_conversion_success=Mock(),
+                data_manager=Mock(),
+                refresh_dashboard=Mock(),
+                refresh_statistics=Mock(),
+            )
+            window.finish_excel_progress = (
+                lambda: main_window.MainWindow.finish_excel_progress(window)
+            )
+            window.close_excel_progress_and_report = (
+                lambda: main_window.MainWindow.close_excel_progress_and_report(window)
+            )
+            worker = main_window.ExcelConversionWorker(ModuleRegistry(), {
+                "source_path": str(source_path),
+                "sender_source_path": str(sender_path),
+                "output_dir": str(output_dir),
+                "open_after": False,
+            })
+            results = []
+            errors = []
+            worker.finished.connect(results.append)
+            worker.failed.connect(errors.append)
+            worker.failed.connect(
+                lambda error: main_window.MainWindow.on_excel_conversion_failed(window, error)
+            )
+
+            with (
+                patch.object(
+                    main_window.QTimer,
+                    "singleShot",
+                    side_effect=lambda delay, callback: callback(),
+                ),
+                patch.object(main_window, "show_warning") as warning,
+            ):
+                worker.run()
+
+            self.assertEqual(results, [])
+            self.assertEqual(len(errors), 1)
+            error = errors[0]
+            self.assertIn("收件电话格式不正确 1 单", error)
+            self.assertIn("主表第 4 行（收件电话）", error)
+            self.assertIn("辅助表第 2 行（お届け先電話番号）", error)
+            self.assertNotIn("收件电话不一致", error)
+            self.assertNotIn(invalid_phone, error)
+            self.assertNotIn(main_row["收件人"], error)
+            self.assertNotIn(main_row["地址"], error)
+            warning.assert_called_once_with(window, "提示", error)
+            window.add_excel_log.assert_called_once_with(
+                "ERROR", f"黑猫上传表生成失败: {error}"
+            )
+            window.excel_generate_button.setEnabled.assert_called_once_with(True)
+            self.assertIsNone(window.excel_pending_error)
+            window.handle_excel_conversion_success.assert_not_called()
+            window.data_manager.add_record.assert_not_called()
+            window.refresh_dashboard.assert_not_called()
+            window.refresh_statistics.assert_not_called()
+            self.assertTrue(output_dir.is_dir())
+            self.assertEqual(list(output_dir.iterdir()), [])
+
     def test_progress_dialog_ignores_escape_rejection(self):
         app = QApplication.instance() or QApplication([])
         dialog = main_window.ExcelProgressDialog()
@@ -421,6 +544,152 @@ class FilePasteProgressTest(unittest.TestCase):
         self.assertIn("01_单SKU_第1份_999条.xlsx", message)
         self.assertIn("逐单匹配客服号码：1200 单", message)
         self.assertIn("已自动打开输出文件夹", message)
+
+    def test_success_message_reports_folder_open_warning_without_false_open_claim(self):
+        warning = "无法自动打开输出文件夹，请手动打开。"
+        output_dir = "C:/temp/synthetic-output"
+        message = main_window.file_paste_success_message({
+            "output_dir": output_dir,
+            "output_paths": [f"{output_dir}/upload.xlsx"],
+            "row_count": 2,
+            "output_opened": False,
+            "output_open_warning": warning,
+        })
+
+        self.assertIn("黑猫上传表生成完成", message)
+        self.assertIn(f"输出文件夹：{output_dir}", message)
+        self.assertIn(warning, message)
+        self.assertNotIn("已自动打开输出文件夹", message)
+
+    def test_success_message_does_not_claim_open_when_open_after_is_disabled(self):
+        message = main_window.file_paste_success_message({
+            "output_dir": "C:/temp/synthetic-output",
+            "output_paths": ["C:/temp/synthetic-output/upload.xlsx"],
+            "row_count": 2,
+            "output_opened": False,
+        })
+
+        self.assertIn("可在上述输出文件夹中查看生成文件", message)
+        self.assertNotIn("已自动打开输出文件夹", message)
+
+    def test_folder_open_warning_preserves_success_records_and_statistics(self):
+        from core.data_manager import DataManager
+
+        application_before = QApplication.instance()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir) / "data"
+            with patch("core.data_manager.PathManager.data_dir", return_value=data_dir):
+                manager = DataManager(data_dir)
+                for record_type, total, success in (
+                    ("扫码核对", 3, 2), ("面单打印", 5, 4),
+                ):
+                    manager.add_record({
+                        "type": record_type,
+                        "source": "synthetic-source",
+                        "output": "synthetic-old-output",
+                        "total": total,
+                        "success": success,
+                        "failed": total - success,
+                        "elapsed": 1,
+                    })
+                previous_records = manager.get_records()
+                manager.add_file_template(
+                    "Synthetic preserved template", "合成模板",
+                    Path(temp_dir) / "synthetic-template.xlsx",
+                )
+                templates_before = manager.templates_path.read_bytes()
+
+                window = SimpleNamespace(
+                    data_manager=manager,
+                    excel_input=Mock(),
+                    excel_sender_input=Mock(),
+                    excel_output_input=Mock(),
+                    stats_detail_text=Mock(),
+                    home_recent_table=Mock(),
+                    add_excel_log=Mock(),
+                    play_done_sound=Mock(),
+                )
+                window.excel_input.text.return_value = str(Path(temp_dir) / "main.xlsx")
+                window.excel_sender_input.text.return_value = str(Path(temp_dir) / "sender.xlsx")
+                card_labels = {}
+                for name in (
+                    "home_today", "home_month", "home_fast", "stats_today",
+                    "stats_month", "stats_all", "stats_fast",
+                ):
+                    label = Mock()
+                    label.objectName.return_value = "InfoValue"
+                    card = Mock()
+                    card.findChildren.return_value = [label]
+                    setattr(window, f"{name}_card", card)
+                    card_labels[name] = label
+                window.set_info_card_value = (
+                    lambda card, value: main_window.MainWindow.set_info_card_value(
+                        window, card, value
+                    )
+                )
+                window.refresh_dashboard = Mock(
+                    side_effect=lambda: main_window.MainWindow.refresh_dashboard(window)
+                )
+                window.refresh_statistics = Mock(
+                    side_effect=lambda: main_window.MainWindow.refresh_statistics(window)
+                )
+                output_dir = Path(temp_dir) / "synthetic-output"
+                warning = "无法自动打开输出文件夹，请手动打开。"
+                result = {
+                    "output_path": str(output_dir / "upload.xlsx"),
+                    "output_dir": str(output_dir),
+                    "output_paths": [str(output_dir / "upload.xlsx")],
+                    "file_count": 1,
+                    "row_count": 2,
+                    "phone_merge_count": 2,
+                    "source_type": "一件代发表格",
+                    "output_opened": False,
+                    "output_open_warning": warning,
+                }
+
+                with patch.object(main_window, "show_info") as info:
+                    main_window.MainWindow.handle_excel_conversion_success(window, result)
+
+                reopened = DataManager(data_dir)
+                records = reopened.get_records()
+                self.assertEqual(records[1:], previous_records)
+                self.assertEqual(len(records), 3)
+                self.assertEqual(records[0]["type"], "文件粘贴")
+                self.assertEqual(records[0]["total"], 2)
+                self.assertEqual(records[0]["success"], 2)
+                self.assertEqual(records[0]["failed"], 0)
+                self.assertEqual(records[0]["output"], result["output_dir"])
+                self.assertEqual(
+                    records[0]["source"], window.excel_input.text()
+                    + " | 客服号码辅助表: " + window.excel_sender_input.text(),
+                )
+                stats = reopened.get_stats()["all"]
+                self.assertEqual(
+                    (stats["tasks"], stats["total"], stats["success"], stats["failed"]),
+                    (3, 10, 8, 2),
+                )
+                self.assertEqual(manager.templates_path.read_bytes(), templates_before)
+                window.refresh_dashboard.assert_called_once_with()
+                window.refresh_statistics.assert_called_once_with()
+                card_labels["stats_all"].setText.assert_called_once_with("10")
+                self.assertIn(
+                    "累计成功：8，失败：2",
+                    window.stats_detail_text.setText.call_args.args[0],
+                )
+                window.home_recent_table.setRowCount.assert_called_once_with(3)
+                window.excel_output_input.setText.assert_called_once_with(str(output_dir))
+                window.play_done_sound.assert_called_once_with()
+                info.assert_called_once()
+                self.assertEqual(info.call_args.args[:2], (window, "完成"))
+                message = info.call_args.args[2]
+                self.assertIn(warning, message)
+                self.assertIn(str(output_dir), message)
+                self.assertNotIn("已自动打开输出文件夹", message)
+                self.assertEqual(
+                    {path.name for path in data_dir.iterdir()},
+                    {"records.json", "templates.json"},
+                )
+        self.assertIs(QApplication.instance(), application_before)
 
 
 if __name__ == "__main__":

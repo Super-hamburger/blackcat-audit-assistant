@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from modules.scan_check.module import run as run_scan_check
-from modules.file_paste.converter import recipient_names_match
+from modules.file_paste.converter import ConversionError, merge_requester_phones, recipient_names_match
 
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
@@ -16,6 +16,22 @@ APP_SPEC.loader.exec_module(app)
 
 
 class AppSelfTestTest(unittest.TestCase):
+    def test_self_test_rejects_the_old_invalid_phone_mismatch_diagnostic(self):
+        def merge_with_old_diagnostic(records, senders):
+            if any(record["phone"] == "080000000001" for record in records):
+                raise ConversionError("客服号码辅助表校验失败：收件电话不一致 1 单。已停止生成。")
+            return merge_requester_phones(records, senders)
+
+        with tempfile.TemporaryDirectory() as root:
+            output_path = Path(root) / "self-test.json"
+            with patch("modules.file_paste.converter.merge_requester_phones",
+                       side_effect=merge_with_old_diagnostic):
+                exit_code = app.run_self_test(output_path)
+            report = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(exit_code, 1)
+            checks = {check["name"]: check for check in report["checks"]}
+            self.assertFalse(checks["reject invalid file_paste phone with accurate diagnostic"]["ok"])
+
     def test_scan_check_health_check_has_no_state_file_side_effect(self):
         with tempfile.TemporaryDirectory() as root:
             runtime_dir = Path(root) / "runtime"
@@ -59,6 +75,7 @@ class AppSelfTestTest(unittest.TestCase):
             report = json.loads(output_path.read_text(encoding="utf-8"))
             self.assertTrue(report["ok"])
             checks = {check["name"]: check for check in report["checks"]}
+            self.assertTrue(checks["reject invalid file_paste phone with accurate diagnostic"]["ok"])
             self.assertIn("scan_check", checks["discover business modules"]["message"])
             self.assertIn("execute scan_check entry", checks)
             self.assertTrue(checks["execute scan_check entry"]["ok"])

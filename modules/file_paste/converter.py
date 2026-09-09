@@ -293,6 +293,16 @@ def canonical_phone(value):
     return compact
 
 
+def phone_validation_issue(value, is_text):
+    if not norm(value):
+        return "为空"
+    if not is_text:
+        return "不是文本"
+    if not canonical_phone(value):
+        return "格式不正确"
+    return ""
+
+
 def canonical_postal(value):
     text = unicodedata.normalize("NFKC", norm(value))
     compact = re.sub(r"[\s\-]", "", text)
@@ -463,42 +473,103 @@ def merge_requester_phones(records, sender_records):
     sender_index = build_unique_reference_index(sender_records, "客服号码辅助表")
 
     invalid_requester = set()
+    invalid_recipient = {issue: set() for issue in ("为空", "不是文本", "格式不正确")}
+    invalid_postal = {issue: set() for issue in ("为空", "格式不正确")}
+    missing_recipient = set()
     phone_mismatch = set()
     postal_mismatch = set()
     recipient_mismatch = set()
+    field_details = []
+    field_detail_count = 0
+
+    def add_field_detail(detail):
+        nonlocal field_detail_count
+        field_detail_count += 1
+        if len(field_details) < 8:
+            field_details.append(detail)
+
     for key, record in primary_index.items():
         sender = sender_index[key]
-        requester_phone = canonical_phone(sender["requester_phone"])
-        if not sender["requester_phone_is_text"] or not requester_phone:
+        primary_location = f"主表第 {record.get('source_row', '?')} 行（收件电话）"
+        sender_location = f"辅助表第 {sender.get('source_row', '?')} 行（お届け先電話番号）"
+        requester_issue = phone_validation_issue(
+            sender["requester_phone"], sender["requester_phone_is_text"],
+        )
+        if requester_issue:
             invalid_requester.add(key)
-        primary_phone = canonical_phone(record["phone"])
-        sender_delivery_phone = canonical_phone(sender["delivery_phone"])
+            add_field_detail(
+                f"辅助表第 {sender.get('source_row', '?')} 行（ご依頼主電話番号）：{requester_issue}"
+            )
+        primary_issue = phone_validation_issue(record["phone"], record.get("phone_is_text", True))
+        sender_issue = phone_validation_issue(
+            sender["delivery_phone"], sender.get("delivery_phone_is_text", True),
+        )
+        for issue, location in ((primary_issue, primary_location), (sender_issue, sender_location)):
+            if issue:
+                invalid_recipient[issue].add(key)
+                add_field_detail(f"{location}：{issue}")
         primary_postal = canonical_postal(record["postal"])
         sender_postal = canonical_postal(sender["postal"])
         if (
-            not record.get("phone_is_text", True)
-            or not sender.get("delivery_phone_is_text", True)
-            or not primary_phone
-            or not sender_delivery_phone
-            or primary_phone != sender_delivery_phone
+            not primary_issue
+            and not sender_issue
+            and canonical_phone(record["phone"]) != canonical_phone(sender["delivery_phone"])
         ):
             phone_mismatch.add(key)
-        if not primary_postal or not sender_postal or primary_postal != sender_postal:
+            add_field_detail(f"{primary_location} 与 {sender_location}：收件电话不一致")
+        primary_postal_location = f"主表第 {record.get('source_row', '?')} 行（收件邮编）"
+        sender_postal_location = f"辅助表第 {sender.get('source_row', '?')} 行（お届け先郵便番号）"
+        for value, postal, location in (
+            (record["postal"], primary_postal, primary_postal_location),
+            (sender["postal"], sender_postal, sender_postal_location),
+        ):
+            if not postal:
+                issue = "为空" if not norm(value) else "格式不正确"
+                invalid_postal[issue].add(key)
+                add_field_detail(f"{location}：{issue}")
+        if primary_postal and sender_postal and primary_postal != sender_postal:
             postal_mismatch.add(key)
-        if not recipient_names_match(record["recipient"], sender["recipient"]):
+            add_field_detail(f"{primary_postal_location} 与 {sender_postal_location}：收件邮编不一致")
+        primary_name = canonical_recipient(record["recipient"])
+        sender_name = canonical_recipient(sender["recipient"])
+        primary_name_location = f"主表第 {record.get('source_row', '?')} 行（收件人）"
+        sender_name_location = f"辅助表第 {sender.get('source_row', '?')} 行（お届け先名）"
+        for name, location in ((primary_name, primary_name_location), (sender_name, sender_name_location)):
+            if not name:
+                missing_recipient.add(key)
+                add_field_detail(f"{location}：为空")
+        if primary_name and sender_name and not recipient_names_match(record["recipient"], sender["recipient"]):
             recipient_mismatch.add(key)
+            add_field_detail(f"{primary_name_location} 与 {sender_name_location}：收件人名不一致")
 
     problems = []
     if invalid_requester:
         problems.append(f"客服号码为空、不是文本或格式不正确 {len(invalid_requester)} 单")
+    for issue, references in invalid_recipient.items():
+        if references:
+            problems.append(f"收件电话{issue} {len(references)} 单")
     if phone_mismatch:
         problems.append(f"收件电话不一致 {len(phone_mismatch)} 单")
+    for issue, references in invalid_postal.items():
+        if references:
+            problems.append(f"收件邮编{issue} {len(references)} 单")
     if postal_mismatch:
         problems.append(f"收件邮编不一致 {len(postal_mismatch)} 单")
+    if missing_recipient:
+        problems.append(f"收件人名为空 {len(missing_recipient)} 单")
     if recipient_mismatch:
         problems.append(f"收件人名不一致 {len(recipient_mismatch)} 单")
     if problems:
-        raise ConversionError("客服号码辅助表校验失败：" + "；".join(problems) + "。已停止生成。")
+        message = "客服号码辅助表校验失败：" + "；".join(problems) + "。已停止生成。"
+        if invalid_requester or any(invalid_recipient.values()):
+            message += "\n请核对原始号码后按文本保存；现有规则要求去除分隔符后为 0 开头的 10 或 11 位数字。"
+        if any(invalid_postal.values()):
+            message += "\n邮编按现有规则需为 7 位数字，请核对原始邮编，不要直接补零。"
+        if field_details:
+            message += "\n字段问题定位：\n" + "\n".join(field_details)
+            if field_detail_count > len(field_details):
+                message += f"\n另有 {field_detail_count - len(field_details)} 处字段问题未展示，请核对两份原表后重试。"
+        raise ConversionError(message)
 
     for key, record in primary_index.items():
         record["requester_phone"] = sender_index[key]["requester_phone"]
@@ -1029,8 +1100,14 @@ class UploadConverter:
                     output_book.close()
 
             report_progress(progress_callback, "completed", "上传表生成完成", len(records), len(records))
+            output_opened = False
+            output_open_warning = ""
             if open_after:
-                os.startfile(batch_output_dir)
+                try:
+                    os.startfile(batch_output_dir)
+                    output_opened = True
+                except OSError:
+                    output_open_warning = "文件已生成，但无法自动打开输出文件夹，请手动打开上述文件夹。"
             completed = True
 
             return {
@@ -1046,6 +1123,8 @@ class UploadConverter:
                 "quantity_issue_orders": quantity_issue_orders,
                 "source_type": source_type,
                 "phone_merge_count": phone_merge_count,
+                "output_opened": output_opened,
+                "output_open_warning": output_open_warning,
             }
         finally:
             had_active_error = sys.exc_info()[0] is not None

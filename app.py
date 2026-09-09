@@ -211,6 +211,39 @@ def run_self_test(output_path=None):
                     excel_result.message,
                 )
 
+                from modules.file_paste.converter import ConversionError
+
+                invalid_phone = "080000000001"
+                for path, cell in ((excel_path, "E2"), (sender_excel_path, "B2")):
+                    invalid_wb = load_workbook(path)
+                    try:
+                        invalid_wb.active[cell] = invalid_phone
+                        invalid_wb.save(path)
+                    finally:
+                        invalid_wb.close()
+                invalid_output = temp_dir / "invalid_phone_output"
+                phone_error = ""
+                try:
+                    registry.run("file_paste", {
+                        "source_path": str(excel_path),
+                        "sender_source_path": str(sender_excel_path),
+                        "output_dir": invalid_output,
+                        "open_after": False,
+                    })
+                except ConversionError as error:
+                    phone_error = str(error)
+                record(
+                    "reject invalid file_paste phone with accurate diagnostic",
+                    "收件电话格式不正确 1 单" in phone_error
+                    and "收件电话不一致" not in phone_error
+                    and "主表第 2 行（收件电话）" in phone_error
+                    and "辅助表第 2 行（お届け先電話番号）" in phone_error
+                    and invalid_phone not in phone_error
+                    and invalid_output.is_dir()
+                    and not any(invalid_output.iterdir()),
+                    phone_error,
+                )
+
                 pdf_only_label_pdf_path = temp_dir / "pdf_only_label_printing_sample.pdf"
                 pdf_only_label_output_dir = temp_dir / "pdf_only_label_output"
                 doc = fitz.open()

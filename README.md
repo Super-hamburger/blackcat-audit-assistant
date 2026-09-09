@@ -1,7 +1,7 @@
 # BlackCat Audit Assistant 开发仓库
 
 - 本机 canonical：`D:\AI_Workspace\project-blackcat-audit-assistant\blackcat-audit-assistant-development`
-- 本次发布分支：`codex/release-v5.0.5`；远端源码：`release/v5.0.5`
+- 当前本机修复分支：`codex/file-paste-phone-diagnostics-20260909`；本次不发布。
 - 正式基线：`v5.0.4` / `748afb96d78e2074b918ba8ff4d5b5a8cfde96ad`
 - 生产状态：仍是迁移候选；L3 和路径切换完成前，旧桌面目录继续作为正式/回退源。
 
@@ -19,6 +19,8 @@ pwsh -NoProfile -File .\tools\Test-BlackCatGovernance.ps1 -Enforce
 只有输出 `ReadyForDevelopment=True` 才能开始修改。检查器验证正式基线、独立 Git 管理目录、旧 worktree 交接证据、两层规则及两个暂存区的禁止项；它不会自动清理或修改文件。
 
 ## 运行
+
+2026-09-09 电话诊断修复仍继承此前候选源码的 5.0.5 版本元数据；该号码不表示正式发布。此次区分无效号码与真正不一致，并定位原表行和字段；相同的 12 位号码仍须核对后再生成。独立测试入口、构建及限制见 [本机修复说明](docs/LOCAL_PHONE_DIAGNOSTICS_20260909.md)。当前桌面复试由来源任务协调后使用官方 L3，禁止直接双击候选 EXE 来代替隔离入口。
 
 V5.0.5 修复辅助表收件名达到长度上限后的精确截短兼容；生成文件保留主表完整姓名。订单、电话、邮编、客服号码校验继续生效。发布记录见 `docs/RELEASE_5.0.5.md`；本地正式安装与旧桌面回退源继续保留。
 

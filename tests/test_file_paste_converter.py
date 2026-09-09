@@ -675,7 +675,8 @@ class UploadConverterTest(unittest.TestCase):
                 sender = self.sender_row(row)
                 sender["お届け先名"] = sender_name
                 sender_path = self.create_sender_source_for(source_path, [sender])
-                with self.assertRaisesRegex(ConversionError, "收件人名不一致"):
+                message = "收件人名为空" if not full_name or not sender_name else "收件人名不一致"
+                with self.assertRaisesRegex(ConversionError, message):
                     UploadConverter().convert(
                         source_path, output_dir, open_after=False,
                         sender_source_path=sender_path,
@@ -778,6 +779,355 @@ class UploadConverterTest(unittest.TestCase):
 
                 self.assertEqual(list(output_dir.iterdir()), [])
 
+    def test_equal_invalid_recipient_phones_report_format_and_original_rows(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            sender_path = Path(temp_dir) / "sender.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            good = self.one_piece_row("GOOD", "SKU-1", 1, "9-1")
+            bad = {**self.one_piece_row("BAD", "SKU-2", 1, "1-1"),
+                   "收件电话": "080000000001"}
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, [good, {}, bad])
+            self.create_workbook(sender_path, YAMATO_SENDER_HEADERS,
+                                 [self.sender_row(bad), {}, self.sender_row(good)])
+            originals = [path.read_bytes() for path in (source_path, sender_path)]
+
+            with self.assertRaises(ConversionError) as caught:
+                UploadConverter().convert(source_path, output_dir, open_after=False,
+                                          sender_source_path=sender_path)
+
+            message = str(caught.exception)
+            self.assertIn("收件电话格式不正确 1 单", message)
+            self.assertNotIn("收件电话不一致", message)
+            self.assertIn("主表第 4 行（收件电话）", message)
+            self.assertIn("辅助表第 2 行（お届け先電話番号）", message)
+            self.assertIn("0 开头", message)
+            self.assertIn("10 或 11 位", message)
+            self.assertNotIn(bad["收件电话"], message)
+            self.assertEqual(originals, [path.read_bytes() for path in (source_path, sender_path)])
+            self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_recipient_phone_errors_do_not_mislabel_invalid_values_as_mismatch(self):
+        cases = [("", "为空"), ("  ", "为空"), (80000000001, "不是文本"),
+                 ("080000000001", "格式不正确"), ("not-a-phone", "格式不正确"),
+                 ("18000000000", "格式不正确")]
+        for bad_value, category in cases:
+            for side in ("main", "sender"):
+                with self.subTest(value=bad_value, side=side), tempfile.TemporaryDirectory() as temp_dir:
+                    source_path = Path(temp_dir) / "main.xlsx"
+                    output_dir = Path(temp_dir) / "output"
+                    row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+                    sender = self.sender_row(row)
+                    if side == "main":
+                        row["收件电话"] = bad_value
+                    else:
+                        sender["お届け先電話番号"] = bad_value
+                    self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, [row])
+                    sender_path = self.create_sender_source_for(source_path, [sender])
+                    with self.assertRaises(ConversionError) as caught:
+                        UploadConverter().convert(source_path, output_dir, open_after=False,
+                                                  sender_source_path=sender_path)
+                    message = str(caught.exception)
+                    self.assertIn(f"收件电话{category} 1 单", message)
+                    self.assertNotIn("收件电话不一致", message)
+                    self.assertIn("主表第 2 行" if side == "main" else "辅助表第 2 行", message)
+                    self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_valid_different_recipient_phones_still_report_mismatch(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            row = self.one_piece_row("REF-1", "SKU-1", 1, "1-1")
+            sender = {**self.sender_row(row), "お届け先電話番号": "08000000001"}
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, [row])
+            sender_path = self.create_sender_source_for(source_path, [sender])
+            with self.assertRaises(ConversionError) as caught:
+                UploadConverter().convert(source_path, output_dir, open_after=False,
+                                          sender_source_path=sender_path)
+            message = str(caught.exception)
+            self.assertIn("收件电话不一致 1 单", message)
+            self.assertNotIn("收件电话格式不正确", message)
+            self.assertIn("主表第 2 行", message)
+            self.assertIn("辅助表第 2 行", message)
+            self.assertNotIn(row["收件电话"], message)
+            self.assertNotIn(sender["お届け先電話番号"], message)
+            self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_valid_equivalent_recipient_phones_keep_source_text(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            row = {**self.one_piece_row("REF-1", "SKU-1", 1, "1-1"),
+                   "收件电话": "０８０（００００）－０００１"}
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, [row])
+            sender_path = self.create_sender_source_for(source_path, [
+                {**self.sender_row(row), "お届け先電話番号": "080 0000 0001"}])
+            result = UploadConverter().convert(source_path, Path(temp_dir) / "output",
+                                               open_after=False, sender_source_path=sender_path)
+            workbook = load_workbook(result["output_path"])
+            try:
+                self.assertEqual(result["phone_merge_count"], 1)
+                self.assertEqual(workbook.active["I2"].value, row["收件电话"])
+            finally:
+                workbook.close()
+
+    def test_phone_issues_are_counted_per_order_and_locations_are_bounded(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [{**self.one_piece_row(f"REF-{index}", "SKU-1", 1, "1-1"),
+                     "收件电话": "080000000001"} for index in range(10)]
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, rows)
+            sender_path = self.create_sender_source_for(source_path)
+            with self.assertRaises(ConversionError) as caught:
+                UploadConverter().convert(source_path, output_dir, open_after=False,
+                                          sender_source_path=sender_path)
+            message = str(caught.exception)
+            self.assertIn("收件电话格式不正确 10 单", message)
+            self.assertNotIn("不一致", message)
+            self.assertIn("另有 12 处", message)
+            self.assertEqual(message.count("行（"), 8)
+            self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_mixed_phone_categories_preserve_independent_errors(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [self.one_piece_row(f"REF-{index}", "SKU-1", 1, "1-1") for index in range(4)]
+            rows[0]["收件电话"] = "080000000001"
+            rows[1]["收件电话"] = ""
+            senders = [self.sender_row(row) for row in rows]
+            senders[1]["お届け先電話番号"] = 80000000001
+            senders[2]["お届け先電話番号"] = "08000000001"
+            senders[3]["ご依頼主電話番号"] = ""
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, rows)
+            sender_path = self.create_sender_source_for(source_path, senders)
+            with self.assertRaises(ConversionError) as caught:
+                UploadConverter().convert(source_path, output_dir, open_after=False,
+                                          sender_source_path=sender_path)
+            message = str(caught.exception)
+            for category in ("为空", "不是文本", "格式不正确", "不一致"):
+                self.assertIn(f"收件电话{category} 1 单", message)
+            self.assertIn("客服号码为空、不是文本或格式不正确 1 单", message)
+            self.assertIn("辅助表第 5 行（ご依頼主電話番号）", message)
+            self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_invalid_postals_report_the_problem_and_original_rows(self):
+        cases = [
+            (None, "为空"),
+            (" \t　 ", "为空"),
+            ("105001", "格式不正确"),
+            (105001, "格式不正确"),
+            ("10500111", "格式不正确"),
+            ("ABC-0011", "格式不正确"),
+        ]
+        for value, category in cases:
+            for side in ("main", "sender", "both"):
+                with self.subTest(value=value, side=side), tempfile.TemporaryDirectory() as temp_dir:
+                    source_path = Path(temp_dir) / "main.xlsx"
+                    sender_path = Path(temp_dir) / "sender.xlsx"
+                    output_dir = Path(temp_dir) / "output"
+                    good = self.one_piece_row("POSTAL-GOOD", "SKU-1", 1, "9-1")
+                    bad = self.one_piece_row("POSTAL-BAD", "SKU-2", 1, "1-1")
+                    sender = self.sender_row(bad)
+                    if side in ("main", "both"):
+                        bad["收件邮编"] = value
+                    if side in ("sender", "both"):
+                        sender["お届け先郵便番号"] = value
+                    self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, [good, {}, bad])
+                    self.create_workbook(sender_path, YAMATO_SENDER_HEADERS,
+                                         [sender, {}, self.sender_row(good)])
+                    with self.assertRaises(ConversionError) as caught:
+                        UploadConverter().convert(source_path, output_dir, open_after=False,
+                                                  sender_source_path=sender_path)
+                    message = str(caught.exception)
+                    self.assertIn(f"收件邮编{category} 1 单", message)
+                    self.assertNotIn("收件邮编不一致", message)
+                    if side in ("main", "both"):
+                        self.assertIn("主表第 4 行（收件邮编）", message)
+                    if side in ("sender", "both"):
+                        self.assertIn("辅助表第 2 行（お届け先郵便番号）", message)
+                    self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_blank_recipient_names_report_missing_values_and_original_rows(self):
+        for value in (None, "", " \t　 "):
+            for side in ("main", "sender", "both"):
+                with self.subTest(value=value, side=side), tempfile.TemporaryDirectory() as temp_dir:
+                    source_path = Path(temp_dir) / "main.xlsx"
+                    sender_path = Path(temp_dir) / "sender.xlsx"
+                    output_dir = Path(temp_dir) / "output"
+                    good = self.one_piece_row("NAME-GOOD", "SKU-1", 1, "9-1")
+                    bad = self.one_piece_row("NAME-BAD", "SKU-2", 1, "1-1")
+                    sender = self.sender_row(bad)
+                    if side in ("main", "both"):
+                        bad["收件人"] = value
+                    if side in ("sender", "both"):
+                        sender["お届け先名"] = value
+                    self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, [good, {}, bad])
+                    self.create_workbook(sender_path, YAMATO_SENDER_HEADERS,
+                                         [sender, {}, self.sender_row(good)])
+                    with self.assertRaises(ConversionError) as caught:
+                        UploadConverter().convert(source_path, output_dir, open_after=False,
+                                                  sender_source_path=sender_path)
+                    message = str(caught.exception)
+                    self.assertIn("收件人名为空 1 单", message)
+                    self.assertNotIn("收件人名不一致", message)
+                    if side in ("main", "both"):
+                        self.assertIn("主表第 4 行（收件人）", message)
+                    if side in ("sender", "both"):
+                        self.assertIn("辅助表第 2 行（お届け先名）", message)
+                    self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_true_postal_and_recipient_conflicts_still_stop_with_locations(self):
+        cases = [
+            ("收件邮编", "お届け先郵便番号", "9999999", "收件邮编"),
+            ("收件人", "お届け先名", "別の検証名", "收件人名"),
+        ]
+        for primary_field, sender_field, different_value, label in cases:
+            with self.subTest(field=primary_field), tempfile.TemporaryDirectory() as temp_dir:
+                source_path = Path(temp_dir) / "main.xlsx"
+                sender_path = Path(temp_dir) / "sender.xlsx"
+                output_dir = Path(temp_dir) / "output"
+                good = self.one_piece_row("IDENTITY-GOOD", "SKU-1", 1, "9-1")
+                bad = self.one_piece_row("IDENTITY-CONFLICT", "SKU-2", 1, "1-1")
+                sender = {**self.sender_row(bad), sender_field: different_value}
+                self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, [good, {}, bad])
+                self.create_workbook(sender_path, YAMATO_SENDER_HEADERS,
+                                     [sender, {}, self.sender_row(good)])
+                with self.assertRaises(ConversionError) as caught:
+                    UploadConverter().convert(source_path, output_dir, open_after=False,
+                                              sender_source_path=sender_path)
+                message = str(caught.exception)
+                self.assertIn(f"{label}不一致 1 单", message)
+                self.assertNotIn(f"{label}为空", message)
+                self.assertNotIn(f"{label}格式不正确", message)
+                self.assertIn(f"主表第 4 行（{primary_field}）", message)
+                self.assertIn(f"辅助表第 2 行（{sender_field}）", message)
+                self.assertNotIn(str(bad[primary_field]), message)
+                self.assertNotIn(different_value, message)
+                self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_mixed_identity_issues_count_orders_and_bound_combined_locations(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [
+                {
+                    **self.one_piece_row(f"MIXED-{index}", "SKU-1", 1, "1-1"),
+                    "收件电话": "080000000001",
+                    "收件邮编": "105001",
+                    "收件人": "",
+                }
+                for index in range(2)
+            ]
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, rows)
+            sender_path = self.create_sender_source_for(source_path)
+            with self.assertRaises(ConversionError) as caught:
+                UploadConverter().convert(source_path, output_dir, open_after=False,
+                                          sender_source_path=sender_path)
+            message = str(caught.exception)
+            self.assertIn("收件电话格式不正确 2 单", message)
+            self.assertIn("收件邮编格式不正确 2 单", message)
+            self.assertIn("收件人名为空 2 单", message)
+            self.assertNotIn("不一致", message)
+            self.assertIn("另有 4 处", message)
+            self.assertEqual(message.count("行（"), 8)
+            self.assertNotIn(rows[0]["收件电话"], message)
+            self.assertNotIn(rows[0]["收件邮编"], message)
+            self.assertEqual(list(output_dir.iterdir()), [])
+
+    def test_supported_postal_formats_and_numeric_cells_keep_original_output(self):
+        cases = [
+            ("１０５－００１１", "1050011"),
+            ("105-0011", "１０５００１１"),
+            ("105 0011", "105-0011"),
+            (1050011, "1050011"),
+            ("1050011", 1050011),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            rows = []
+            senders = []
+            expected = {}
+            for index, (primary_postal, sender_postal) in enumerate(cases):
+                row = {
+                    **self.one_piece_row(f"POSTAL-FORMAT-{index}", "SKU-1", 1, "1-1"),
+                    "收件邮编": primary_postal,
+                }
+                rows.append(row)
+                senders.append({**self.sender_row(row), "お届け先郵便番号": sender_postal})
+                expected[row["参考单号"]] = str(primary_postal)
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, rows)
+            sender_path = self.create_sender_source_for(source_path, list(reversed(senders)))
+            originals = [path.read_bytes() for path in (source_path, sender_path)]
+            result = UploadConverter().convert(source_path, Path(temp_dir) / "output",
+                                               open_after=False, sender_source_path=sender_path)
+            self.assertEqual(result["row_count"], len(cases))
+            self.assertEqual(result["phone_merge_count"], len(cases))
+            self.assertFalse(result["output_opened"])
+            self.assertEqual(result["output_open_warning"], "")
+            for output_path in result["output_paths"]:
+                workbook = load_workbook(output_path, data_only=True)
+                try:
+                    actual = {
+                        values[0]: values[10]
+                        for values in workbook.active.iter_rows(min_row=2, values_only=True)
+                        if values[0]
+                    }
+                    self.assertEqual(actual, expected)
+                finally:
+                    workbook.close()
+            self.assertEqual(originals, [path.read_bytes() for path in (source_path, sender_path)])
+
+    def test_output_folder_open_failure_keeps_completed_readable_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            rows = [
+                self.one_piece_row("OPEN-ONE", "SKU-1", 1, "1-1"),
+                self.one_piece_row("OPEN-MANY", "SKU-2", 2, "2-1"),
+            ]
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, rows)
+            sender_path = self.create_sender_source_for(source_path)
+            originals = [path.read_bytes() for path in (source_path, sender_path)]
+            private_error = "synthetic private shell failure"
+            with patch(
+                "modules.file_paste.converter.os.startfile",
+                side_effect=OSError(private_error),
+                create=True,
+            ) as open_folder:
+                result = UploadConverter().convert(source_path, output_dir, open_after=True,
+                                                   sender_source_path=sender_path)
+            open_folder.assert_called_once_with(Path(result["output_dir"]))
+            self.assertFalse(result["output_opened"])
+            self.assertTrue(result["output_open_warning"])
+            self.assertNotIn(private_error, result["output_open_warning"])
+            self.assertEqual(result["row_count"], 2)
+            self.assertEqual(result["phone_merge_count"], 2)
+            self.assertEqual(result["file_count"], 3)
+            output_paths = [Path(path) for path in result["output_paths"]]
+            self.assertEqual(set(Path(result["output_dir"]).iterdir()), set(output_paths))
+            references = [set(self.output_references(path)) for path in output_paths]
+            self.assertEqual(references, [{"OPEN-ONE"}, {"OPEN-MANY"}, {"OPEN-ONE", "OPEN-MANY"}])
+            self.assertEqual(originals, [path.read_bytes() for path in (source_path, sender_path)])
+
+    def test_output_folder_safety_guard_error_still_stops_and_cleans_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            row = self.one_piece_row("OPEN-BLOCKED", "SKU-1", 1, "1-1")
+            self.create_workbook(source_path, ONE_PIECE_REQUIRED_HEADERS, [row])
+            sender_path = self.create_sender_source_for(source_path)
+            with patch(
+                "modules.file_paste.converter.os.startfile",
+                side_effect=RuntimeError("synthetic blocked launch"),
+                create=True,
+            ) as open_folder:
+                with self.assertRaisesRegex(RuntimeError, "synthetic blocked launch"):
+                    UploadConverter().convert(source_path, output_dir, open_after=True,
+                                              sender_source_path=sender_path)
+            open_folder.assert_called_once()
+            self.assertEqual(list(output_dir.iterdir()), [])
+
     def test_sender_source_rejects_duplicate_required_headers(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             source_path = Path(temp_dir) / "one-piece.xlsx"
@@ -805,7 +1155,7 @@ class UploadConverterTest(unittest.TestCase):
     def test_sender_source_rejects_numeric_order_keys_or_recipient_phones(self):
         cases = [
             ({"参考单号": 123456789}, "订单键必须按文本保存"),
-            ({"收件电话": 9012345678}, "收件电话不一致"),
+            ({"收件电话": 9012345678}, "收件电话不是文本"),
         ]
         for overrides, message in cases:
             with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as temp_dir:

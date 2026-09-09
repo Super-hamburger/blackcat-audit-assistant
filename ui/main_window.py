@@ -99,6 +99,11 @@ def file_paste_success_message(result):
         if phone_merge_count
         else ""
     )
+    output_open_message = result.get("output_open_warning") or (
+        "已自动打开输出文件夹。"
+        if result.get("output_opened", True)
+        else "可在上述输出文件夹中查看生成文件。"
+    )
     return (
         "黑猫上传表生成完成。"
         f"\n识别格式：{result.get('source_type', '')}"
@@ -111,7 +116,7 @@ def file_paste_success_message(result):
         f"\n地址超长已放入O列：{result.get('address_overflow_count', 0)} 行"
         f"\nSKU数量待确认：{result.get('quantity_issue_count', 0)} 行"
         f"\n\n生成文件：\n{names}"
-        "\n\n已自动打开输出文件夹。"
+        f"\n\n{output_open_message}"
     )
 
 
