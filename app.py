@@ -160,7 +160,7 @@ def run_self_test(output_path=None):
                     "州", "城市", "地址", "地址2", "收件公司", "收件邮编", "数量", "货架", "客户编号",
                 ])
                 ws.append([
-                    "SELFTEST001", "SKU001", "宅急便", sample_recipient, "0312345678",
+                    "SELFTEST001", "SKU001", "宅急便", sample_recipient, "080000000001",
                     "東京都", "新宿区", "西新宿1-1-1", "101", "SelfTest", "1600023", 1, "1-1", "12027",
                 ])
                 wb.save(excel_path)
@@ -176,7 +176,7 @@ def run_self_test(output_path=None):
                     "ご依頼主電話番号",
                 ])
                 sender_ws.append([
-                    "SELFTEST001", "0312345678", "1600023", sample_recipient[:16], "08000000001",
+                    "SELFTEST001", "080000000001", "1600023", sample_recipient[:16], "012345678901",
                 ])
                 sender_wb.save(sender_excel_path)
                 sender_wb.close()
@@ -190,11 +190,13 @@ def run_self_test(output_path=None):
                 excel_data = excel_result.data or {}
                 excel_output = Path(excel_data.get("output_path", ""))
                 requester_phone_ok = False
+                recipient_phone_ok = False
                 recipient_name_ok = False
                 if excel_output.exists():
                     output_wb = load_workbook(excel_output, data_only=True)
                     try:
-                        requester_phone_ok = output_wb.active["T2"].value == "08000000001"
+                        requester_phone_ok = output_wb.active["T2"].value == "012345678901"
+                        recipient_phone_ok = output_wb.active["I2"].value == "080000000001"
                         recipient_name_ok = output_wb.active["P2"].value == sample_recipient
                     finally:
                         output_wb.close()
@@ -206,6 +208,7 @@ def run_self_test(output_path=None):
                     and excel_data.get("address_overflow_count") == 0
                     and excel_data.get("quantity_issue_count") == 0
                     and requester_phone_ok
+                    and recipient_phone_ok
                     and recipient_name_ok
                     and excel_output.exists(),
                     excel_result.message,
@@ -213,7 +216,7 @@ def run_self_test(output_path=None):
 
                 from modules.file_paste.converter import ConversionError
 
-                invalid_phone = "080000000001"
+                invalid_phone = "0800000000000001"
                 for path, cell in ((excel_path, "E2"), (sender_excel_path, "B2")):
                     invalid_wb = load_workbook(path)
                     try:

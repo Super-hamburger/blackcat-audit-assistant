@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QProgressBar, QPushButton
 
 from core.modules.module_registry import ModuleRegistry
@@ -367,7 +367,7 @@ class FilePasteProgressTest(unittest.TestCase):
             source_path = Path(temp_dir) / "main.xlsx"
             sender_path = Path(temp_dir) / "sender.xlsx"
             output_dir = Path(temp_dir) / "output"
-            invalid_phone = "080000000001"
+            invalid_phone = "0800000000000001"
             main_row = {
                 "参考单号": "TEST-UI-PHONE",
                 "SKU": "TEST-SKU",
@@ -474,6 +474,110 @@ class FilePasteProgressTest(unittest.TestCase):
             self.assertTrue(output_dir.is_dir())
             self.assertEqual(list(output_dir.iterdir()), [])
 
+    def test_real_worker_normalizes_valid_twelve_digit_phone_roles_and_records_success(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "main.xlsx"
+            sender_path = Path(temp_dir) / "sender.xlsx"
+            output_dir = Path(temp_dir) / "output"
+            main_row = {
+                "参考单号": "TEST-UI-B2-PHONE",
+                "SKU": "TEST-SKU",
+                "收件人": "検証用氏名",
+                "收件电话": "０８０-００００-００００１",
+                "州": "東京都",
+                "城市": "港区",
+                "地址": "検証用住所",
+                "收件邮编": "１０５－００１１",
+                "数量": 1,
+                "货架": "1-1",
+                "运输方式": "宅急便",
+                "客户编号": "12029",
+            }
+            sender_row = {
+                "お客様管理番号(内部ID)": main_row["参考单号"],
+                "お届け先電話番号": "080000000001",
+                "お届け先郵便番号": "1050011",
+                "お届け先名": main_row["收件人"],
+                "ご依頼主電話番号": "０１２-３４５６-７８９０１",
+            }
+            for path, headers, row in (
+                (source_path, ONE_PIECE_REQUIRED_HEADERS, main_row),
+                (sender_path, YAMATO_SENDER_HEADERS, sender_row),
+            ):
+                workbook = Workbook()
+                try:
+                    workbook.active.append(headers)
+                    workbook.active.append([row[header] for header in headers])
+                    workbook.save(path)
+                finally:
+                    workbook.close()
+            original_bytes = {
+                path: path.read_bytes() for path in (source_path, sender_path)
+            }
+            window = SimpleNamespace(
+                data_manager=Mock(),
+                excel_input=Mock(),
+                excel_sender_input=Mock(),
+                excel_output_input=Mock(),
+                add_excel_log=Mock(),
+                refresh_dashboard=Mock(),
+                refresh_statistics=Mock(),
+                play_done_sound=Mock(),
+            )
+            window.excel_input.text.return_value = str(source_path)
+            window.excel_sender_input.text.return_value = str(sender_path)
+            worker = main_window.ExcelConversionWorker(ModuleRegistry(), {
+                "source_path": str(source_path),
+                "sender_source_path": str(sender_path),
+                "output_dir": str(output_dir),
+                "open_after": False,
+            })
+            results = []
+            errors = []
+            worker.finished.connect(results.append)
+            worker.failed.connect(errors.append)
+            worker.finished.connect(
+                lambda result: main_window.MainWindow.handle_excel_conversion_success(
+                    window, result
+                )
+            )
+
+            with patch.object(main_window, "show_info") as info:
+                worker.run()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 1)
+            result = results[0]
+            self.assertEqual(result["row_count"], 1)
+            self.assertEqual(result["phone_merge_count"], 1)
+            self.assertGreater(len(result["output_paths"]), 0)
+            for output_path in result["output_paths"]:
+                workbook = load_workbook(output_path, data_only=True)
+                try:
+                    sheet = workbook.active
+                    for coordinate, expected in (
+                        ("I2", "080000000001"),
+                        ("T2", "012345678901"),
+                        ("K2", "1050011"),
+                    ):
+                        self.assertEqual(sheet[coordinate].value, expected)
+                        self.assertEqual(sheet[coordinate].data_type, "s")
+                    self.assertEqual(sheet["A2"].value, main_row["参考单号"])
+                    self.assertEqual(sheet["AB2"].value, "LP[1-1/12029]")
+                finally:
+                    workbook.close()
+            for path, before in original_bytes.items():
+                self.assertEqual(path.read_bytes(), before)
+            window.data_manager.add_record.assert_called_once()
+            record = window.data_manager.add_record.call_args.args[0]
+            self.assertEqual(record["type"], "文件粘贴")
+            self.assertEqual((record["total"], record["success"], record["failed"]), (1, 1, 0))
+            window.refresh_dashboard.assert_called_once_with()
+            window.refresh_statistics.assert_called_once_with()
+            info.assert_called_once()
+            self.assertIn("逐单匹配客服号码：1 单", info.call_args.args[2])
+            self.assertNotIn("已自动打开输出文件夹", info.call_args.args[2])
+
     def test_progress_dialog_ignores_escape_rejection(self):
         app = QApplication.instance() or QApplication([])
         dialog = main_window.ExcelProgressDialog()
@@ -536,6 +640,7 @@ class FilePasteProgressTest(unittest.TestCase):
             "missing_count": 0,
             "address_overflow_count": 0,
             "quantity_issue_count": 0,
+            "shipment_type_issue_count": 2,
             "phone_merge_count": 1200,
         })
 
@@ -543,6 +648,8 @@ class FilePasteProgressTest(unittest.TestCase):
         self.assertIn("输出文件夹：C:/temp/黑猫上传表_20260716_120000", message)
         self.assertIn("01_单SKU_第1份_999条.xlsx", message)
         self.assertIn("逐单匹配客服号码：1200 单", message)
+        self.assertIn("红色标记字段为空：0 行", message)
+        self.assertIn("运输方式待确认：2 行", message)
         self.assertIn("已自动打开输出文件夹", message)
 
     def test_success_message_reports_folder_open_warning_without_false_open_claim(self):
@@ -570,6 +677,7 @@ class FilePasteProgressTest(unittest.TestCase):
         })
 
         self.assertIn("可在上述输出文件夹中查看生成文件", message)
+        self.assertIn("运输方式待确认：0 行", message)
         self.assertNotIn("已自动打开输出文件夹", message)
 
     def test_folder_open_warning_preserves_success_records_and_statistics(self):

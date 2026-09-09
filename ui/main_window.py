@@ -95,7 +95,7 @@ def file_paste_success_message(result):
     names = "\n".join(f"- {Path(path).name}" for path in output_paths)
     phone_merge_count = int(result.get("phone_merge_count", 0) or 0)
     phone_merge_line = (
-        f"\n逐单匹配客服号码：{phone_merge_count} 单"
+        f"\n逐单匹配客服号码：{phone_merge_count} 单（取自黑猫辅助表，收件电话取自主表）"
         if phone_merge_count
         else ""
     )
@@ -115,6 +115,7 @@ def file_paste_success_message(result):
         f"\n红色标记字段为空：{result.get('missing_count', 0)} 行"
         f"\n地址超长已放入O列：{result.get('address_overflow_count', 0)} 行"
         f"\nSKU数量待确认：{result.get('quantity_issue_count', 0)} 行"
+        f"\n运输方式待确认：{result.get('shipment_type_issue_count', 0)} 行"
         f"\n\n生成文件：\n{names}"
         f"\n\n{output_open_message}"
     )
@@ -655,6 +656,7 @@ class MainWindow(QMainWindow):
         desc = QLabel(
             "一件代发表作为主数据保留货位；同时选择对应的黑猫客服号码辅助表，"
             "可在同一文件夹一次框选两份，选择顺序不限，软件会自动识别并逐单匹配。"
+            "客服号码取自黑猫表，收件电话取自主表；电话及邮编会转换为半角数字。"
             "两表数据量或订单集合不一致时会停止，并导出差异明细。"
             "黑猫新版 Excel 仍可单独使用。"
         )

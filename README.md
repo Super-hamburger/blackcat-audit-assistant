@@ -1,7 +1,7 @@
 # BlackCat Audit Assistant 开发仓库
 
 - 本机 canonical：`D:\AI_Workspace\project-blackcat-audit-assistant\blackcat-audit-assistant-development`
-- 当前本机修复分支：`codex/file-paste-phone-diagnostics-20260909`；本次不发布。
+- 当前本机修复分支：`codex/file-paste-b2-phone-format-20260909`；本次不发布。
 - 正式基线：`v5.0.4` / `748afb96d78e2074b918ba8ff4d5b5a8cfde96ad`
 - 生产状态：仍是迁移候选；L3 和路径切换完成前，旧桌面目录继续作为正式/回退源。
 
@@ -20,7 +20,7 @@ pwsh -NoProfile -File .\tools\Test-BlackCatGovernance.ps1 -Enforce
 
 ## 运行
 
-2026-09-09 电话诊断修复仍继承此前候选源码的 5.0.5 版本元数据；该号码不表示正式发布。此次区分无效号码与真正不一致，并定位原表行和字段；相同的 12 位号码仍须核对后再生成。独立测试入口、构建及限制见 [本机修复说明](docs/LOCAL_PHONE_DIAGNOSTICS_20260909.md)。当前桌面复试由来源任务协调后使用官方 L3，禁止直接双击候选 EXE 来代替隔离入口。
+2026-09-09 格式修复仍继承此前候选源码的 5.0.5 版本元数据；该号码不表示正式发布。按 B2 字段规范输出最多 15 位半角数字电话，移除旧的 0 开头、10/11 位限制；仅按长度不能把 12 位号码判定为错误。客服号码按订单从黑猫表补入，收件电话仍取主表；有效邮编统一输出 7 位半角数字。独立测试入口、构建及限制见 [本机格式修复说明](docs/LOCAL_B2_PHONE_FORMAT_20260909.md)。当前桌面复试由来源任务协调后使用官方 L3，禁止直接双击候选 EXE 来代替隔离入口。
 
 V5.0.5 修复辅助表收件名达到长度上限后的精确截短兼容；生成文件保留主表完整姓名。订单、电话、邮编、客服号码校验继续生效。发布记录见 `docs/RELEASE_5.0.5.md`；本地正式安装与旧桌面回退源继续保留。
 
@@ -56,10 +56,10 @@ pwsh -NoProfile -File .\tools\Invoke-BlackCatPythonL1.ps1
 
 ~~~powershell
 Set-Location D:\AI_Workspace\project-blackcat-audit-assistant
-& "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" -I -B .\.codex-temp\build-v5.0.5-20260908.py <已通过治理的完整源码提交>
+& "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" -I -B .\.codex-temp\build-b2-phone-format-20260909.py --source-commit <已通过治理的完整源码提交>
 ~~~
 
-正式 EXE 使用 `--self-test --self-test-output <全新报告路径>`；ZIP 仅包含 `BlackCatAuditAssistant/`。内嵌清单的 SHA 留空，ZIP 生成后填写源码清单的真实哈希并校验包契约。
+本地候选 EXE 使用 `--self-test --self-test-output <全新报告路径>`；此构建不制作 ZIP、不发布。正式发布另行要求 ZIP 仅包含 `BlackCatAuditAssistant/`，并在生成后记录真实 SHA 和校验包契约。
 
 历史入口包括 `installer/build_portable.bat` 和 `installer/build_onefile.bat`。旧 `tools/build_release.py`、`tools/clean.py` 暂停使用；任何构建必须先有 L2 计划和包内容检查，不能把历史输出、日志、用户数据或本机配置打入安装包。
 

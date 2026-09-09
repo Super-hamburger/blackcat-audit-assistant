@@ -1,3 +1,4 @@
+from copy import copy
 from datetime import datetime
 import os
 from pathlib import Path
@@ -54,7 +55,7 @@ TEXT_COLUMNS = ("A", "B", "I", "K", "L", "M", "N", "O", "P", "T", "AB", "AC", "A
 PROGRESS_REPORT_INTERVAL = 50
 MAX_OUTPUT_ROWS = 999
 MARKER_MAX_LENGTH = 50
-JAPANESE_PHONE_DIGIT_LENGTHS = {10, 11}
+B2_PHONE_MAX_DIGITS = 15
 
 
 class ConversionCancelled(Exception):
@@ -284,11 +285,12 @@ def canonical_reference(value):
 
 
 def canonical_phone(value):
+    # B2 accepts up to 15 half-width digits/hyphens; write the digit-only form.
     text = unicodedata.normalize("NFKC", norm(value))
     compact = re.sub(r"[\s\-‐‑‒–—―ー−()（）]", "", text)
-    if not compact.isascii() or not compact.isdigit() or not compact.startswith("0"):
+    if not compact.isascii() or not compact.isdigit():
         return ""
-    if len(compact) not in JAPANESE_PHONE_DIGIT_LENGTHS:
+    if len(compact) > B2_PHONE_MAX_DIGITS:
         return ""
     return compact
 
@@ -562,7 +564,7 @@ def merge_requester_phones(records, sender_records):
     if problems:
         message = "客服号码辅助表校验失败：" + "；".join(problems) + "。已停止生成。"
         if invalid_requester or any(invalid_recipient.values()):
-            message += "\n请核对原始号码后按文本保存；现有规则要求去除分隔符后为 0 开头的 10 或 11 位数字。"
+            message += "\n请核对原始号码并按文本保存；电话规范化后须为最多 15 位半角数字，不补零或删减数字。"
         if any(invalid_postal.values()):
             message += "\n邮编按现有规则需为 7 位数字，请核对原始邮编，不要直接补零。"
         if field_details:
@@ -851,7 +853,7 @@ def combine_one_piece_address(record):
     return " ".join(part for part in (main, record["apartment"]) if part)
 
 
-def clone_template_row(sheet, source_row, target_row):
+def clone_template_row(sheet, source_row, target_row, template_styles=None):
     for source in sheet[source_row]:
         if source.value is None and not source.has_style:
             continue
@@ -859,7 +861,9 @@ def clone_template_row(sheet, source_row, target_row):
         target = sheet.cell(target_row, column)
         target.value = source.value
         if source.has_style:
-            target._style = source._style
+            target._style = copy(
+                source._style if template_styles is None else template_styles[column]
+            )
 
 
 def set_text(sheet, coordinate, value):
@@ -1053,6 +1057,7 @@ class UploadConverter:
             split_count = 0
             overflow_count = 0
             missing_count = 0
+            shipment_type_issue_count = 0
             quantity_issue_orders = []
             processed_records = 0
             part_numbers = {"SKU×1": 0, "SKU×N和多SKU": 0, "完整成品表": 0}
@@ -1078,6 +1083,7 @@ class UploadConverter:
                         split_count += stats["split_count"]
                         overflow_count += stats["overflow_count"]
                         missing_count += stats["missing_count"]
+                        shipment_type_issue_count += stats["shipment_type_issue_count"]
                         quantity_issue_orders.extend(stats["quantity_issue_orders"])
                     output_path = batch_output_dir / self.output_file_name(
                         file_sequence,
@@ -1120,6 +1126,7 @@ class UploadConverter:
                 "missing_count": missing_count,
                 "address_overflow_count": overflow_count,
                 "quantity_issue_count": len(quantity_issue_orders),
+                "shipment_type_issue_count": shipment_type_issue_count,
                 "quantity_issue_orders": quantity_issue_orders,
                 "source_type": source_type,
                 "phone_merge_count": phone_merge_count,
@@ -1188,12 +1195,18 @@ class UploadConverter:
         split_count = 0
         overflow_count = 0
         missing_count = 0
+        shipment_type_issue_count = 0
         quantity_issue_orders = []
+        # Keep warnings local to each cell, including cells in the first row.
+        template_styles = {cell.column: copy(cell._style) for cell in output_sheet[2]}
         for row_offset, record in enumerate(records, start=1):
             control.checkpoint()
             output_row = row_offset + 1
             if output_row > 2:
-                clone_template_row(output_sheet, 2, output_row)
+                clone_template_row(output_sheet, 2, output_row, template_styles)
+            else:
+                for cell in output_sheet[2]:
+                    cell._style = copy(template_styles[cell.column])
 
             address_text = (
                 combine_one_piece_address(record)
@@ -1229,16 +1242,20 @@ class UploadConverter:
             )
             if quantity_issue:
                 quantity_issue_orders.append(record["reference"])
+            if shipment_type_issue:
+                shipment_type_issue_count += 1
 
             values = {
                 "A": record["reference"], "B": shipment_type,
-                "E": datetime.now().strftime("%Y%m%d"), "I": record["phone"],
-                "K": record["postal"], "L": address["L"], "M": address["M"],
+                "E": datetime.now().strftime("%Y%m%d"),
+                "I": canonical_phone(record["phone"]) or record["phone"],
+                "K": canonical_postal(record["postal"]) or record["postal"],
+                "L": address["L"], "M": address["M"],
                 "N": address["N"], "O": address["O"], "P": record["recipient"],
                 "AB": ab_value, "AC": ac_value, "AD": ad_value,
             }
             if source_type == "一件代发表格":
-                values["T"] = record["requester_phone"]
+                values["T"] = canonical_phone(record["requester_phone"])
             for column, value in values.items():
                 set_text(output_sheet, f"{column}{output_row}", value)
 
@@ -1278,6 +1295,7 @@ class UploadConverter:
             "split_count": split_count,
             "overflow_count": overflow_count,
             "missing_count": missing_count,
+            "shipment_type_issue_count": shipment_type_issue_count,
             "quantity_issue_orders": quantity_issue_orders,
         }
 
