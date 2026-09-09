@@ -3,12 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BlackCat Audit Assistant</title>
+  <title>黑猫审单助手 5.0.5</title>
 </head>
 <body>
-  <h1>BlackCat Audit Assistant</h1>
-  <p>Current version: 4.2.0</p>
-  <p><a href="./update_manifest.json">update_manifest.json</a></p>
-  <p><a href="https://github.com/Super-hamburger/blackcat-audit-assistant/releases/tag/v4.2.0">GitHub Release</a></p>
+  <h1>黑猫审单助手</h1>
+  <p>最新正式版本：5.0.5（Windows）</p>
+  <p><a href="https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v5.0.5/BlackCatAuditAssistant_Setup_5.0.5.zip">下载黑猫审单助手 5.0.5</a></p>
+  <p>安装包 SHA-256：<code>a50a5eca37cdd0377b84ecc7997c87c131d193a8cf77e713005e5ed9809bf98a</code></p>
+  <h2>本次更新</h2>
+  <ul>
+    <li>文件粘贴按订单从黑猫辅助表补全客服号码；收件电话、货位和 LP 标记仍取自主表。</li>
+    <li>电话规范化为最多 15 位半角数字，邮编规范化为 7 位半角数字，保留前导零。</li>
+    <li>区分字段为空、格式错误与两表不一致，提示原始表格行号和字段位置。</li>
+    <li>修复提示颜色串行影响，补充运输方式待确认数量；无法自动打开输出文件夹时保留已生成文件。</li>
+    <li>兼容辅助表收件姓名按 32 字节上限精确截短的情况，成品保留主表完整姓名。</li>
+  </ul>
+  <p><a href="https://github.com/Super-hamburger/blackcat-audit-assistant/releases/tag/v5.0.5">完整发布说明</a> · <a href="./update_manifest.json">自动更新清单</a></p>
 </body>
 </html>

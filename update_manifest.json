@@ -1,15 +1,17 @@
 {
-  "latest_version": "5.0.4",
-  "message": "正式版 5.0.4 已正式发布；扫码验单去重、共创查询不限日期和文件粘贴双表核对现可通过自动更新使用。",
+  "latest_version": "5.0.5",
+  "message": "正式版 5.0.5 已正式发布；文件粘贴客服号码、电话邮编格式与标色修复可通过自动更新使用。",
   "manifest_url": "https://super-hamburger.github.io/blackcat-audit-assistant/update_manifest.json",
-  "download_url": "https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v5.0.4/BlackCatAuditAssistant_Setup_5.0.4.zip",
-  "package_sha256": "774ed40846982439f23352bb73d6eb4f6b935bb334805f0906532fbd7bd8a3c9",
+  "download_url": "https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v5.0.5/BlackCatAuditAssistant_Setup_5.0.5.zip",
+  "package_sha256": "a50a5eca37cdd0377b84ecc7997c87c131d193a8cf77e713005e5ed9809bf98a",
   "mandatory": false,
-  "published_at": "2026-08-30T02:40:28+09:00",
+  "published_at": "2026-09-09T22:40:00+09:00",
   "release_notes": [
-    "扫码验单导入 Excel 或读取共创网页时，自动忽略已经导入的出库单。",
-    "共创网页读取不再限制今天和昨天，也不会修改查询条件；软件完整读取当前查询结果的全部分页。",
-    "文件粘贴可一次框选一件代发表和黑猫辅助表，自动识别主副表并逐单合并正确的客服号码与货位信息。",
-    "两张表的数据量或订单集合不一致时停止生成，并导出未匹配数据明细。"
+    "按订单从黑猫宅急便表补入客服号码，保留一件代发主表收件电话、货位和 LP 标记。",
+    "按 B2 格式输出最多15位半角数字电话及7位半角数字邮编，保留全部数字和前导零，纠正旧的10/11位限制。",
+    "区分为空、非文本、格式错误与真正不一致，提供原表行号和字段定位；异常行颜色不再影响正常行，运输方式异常单独提示。",
+    "修复辅助表收件人姓名达到长度上限而精确截短时，文件粘贴误报姓名不一致的问题。",
+    "生成文件保留主表完整姓名，继续严格核对订单、电话、邮编和客服号码。",
+    "订单数量、订单集合或收件姓名、电话、邮编校验失败时仍停止生成，不接受任意短名或近似姓名。"
   ]
 }
