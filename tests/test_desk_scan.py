@@ -187,6 +187,17 @@ class ScanPageTest(unittest.TestCase):
         self.assertEqual("sku", self.page.state)
         self.assertEqual(0, self.page.stack.currentIndex())
 
+    def test_export_button_writes_the_list_and_selects_the_file(self):
+        self.read()
+        self.scan(A), self.scan(SKU_A), self.scan(B), self.scan("other")
+        self.page.show_waiting()
+        self.assertEqual(["SKU 不对", "没扫"], [self.page.table.item(row, 2).text() for row in range(2)])
+        with tempfile.TemporaryDirectory() as folder, patch("desk.scan_page.default_folder", lambda: Path(folder)), patch("desk.scan_page.reveal") as reveal:
+            self.page.on_export()
+            files = list(Path(folder).iterdir())
+            reveal.assert_called_once_with(files)
+        self.assertIn("已导出 未放行订单_", self.page.status.text())
+
     def test_home_and_records_follow_the_progress(self):
         self.read()
         self.scan(A), self.scan(SKU_A)

@@ -10,9 +10,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QDateEdit, QFrame, QHBoxLayout
 
 from core.app_logger import AppLogger
 from desk import style
+from desk.output import default_folder, reveal
 from desk.scan_field import ScanField
 from desk.widgets import Cat, button, label, rule, set_role
-from modules.order_check.checker import Checker, CheckError, read_excel
+from modules.order_check.checker import Checker, CheckError, export_waiting, read_excel
 from modules.order_check.site import SiteError, SiteSession
 
 # state: (background, text colour, cat, sound)
@@ -143,6 +144,7 @@ class ScanPage(QWidget):
         head = QHBoxLayout()
         self.list_title = label("", 22, True)
         head.addWidget(self.list_title, 1)
+        head.addWidget(button("导出 Excel", "pill", self.on_export))
         head.addWidget(button("回到扫码", "pill", self.show_stage))
         box.addLayout(head)
         self.table = QTableWidget(0, 4)
@@ -150,6 +152,7 @@ class ScanPage(QWidget):
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(42)
         self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -281,13 +284,24 @@ class ScanPage(QWidget):
         self.list_title.setText(f"没放行的 {len(waiting)} 单")
         self.table.setRowCount(len(waiting))
         for row, order in enumerate(waiting):
-            marked = order.number in self.checker.marked
-            for column, text in enumerate((order.number, order.sku, "已标记" if marked else "没扫", order.added[:16])):
+            status = self.checker.status(order.number)
+            for column, text in enumerate((order.number, order.sku, status, order.added[:16])):
                 item = QTableWidgetItem(text)
-                if marked and column == 2:
+                if status != "没扫" and column == 2:
                     item.setForeground(QColor(style.current["bad"]))
                 self.table.setItem(row, column, item)
         self.stack.setCurrentIndex(1)
+        self.field.setFocus()
+
+    def on_export(self):
+        try:
+            path = export_waiting(self.checker, default_folder())
+        except CheckError as error:
+            self._say(str(error), True)
+            return self.sounds.play("hold")
+        self._say(f"已导出 {path.name}")
+        reveal([path])
+        self.sounds.play("done")
         self.field.setFocus()
 
     def showEvent(self, event):

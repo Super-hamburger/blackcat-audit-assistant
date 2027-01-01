@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from modules.order_check.checker import CheckError, Checker, clean, read_excel
+from modules.order_check.checker import CheckError, Checker, clean, export_waiting, read_excel
 
 
 def row(number, sku, quantity="1", status="待发货", added="2027-01-01 12:22:49"):
@@ -96,6 +96,29 @@ class CheckerTest(unittest.TestCase):
         self.checker.done["430000000000"] = "2020-01-01 10:00:00"
         self.checker.save()
         self.assertNotIn("430000000000", json.loads(self.path.read_text(encoding="utf-8"))["done"])
+
+    def test_waiting_orders_are_exported_with_the_reason(self):
+        from openpyxl import load_workbook
+        self.checker.load([*ROWS, row("400000001101", "=SUM(1)")], "test")
+        self.scan(A, "01jan20sample01aa", B, "Other-SKU", "400000003672")
+        self.checker.mark()
+        restarted = Checker(self.path)
+        path = export_waiting(restarted, self.path.parent / "new folder")
+        sheet = load_workbook(path).active
+        self.assertEqual(
+            [("出库单号", "SKU", "状态", "扫到的 SKU", "添加时间"),
+             (B, "02feb20sample02aa", "SKU 不对", "Other-SKU", "2027-01-01 12:22:49"),
+             ("400000003672", "123456789", "已标记", None, "2027-01-01 12:22:49"),
+             ("400000001101", "=SUM(1)", "没扫", None, "2027-01-01 12:22:49")], list(sheet.values))
+        self.assertEqual("s", sheet["B4"].data_type)
+        self.scan(B, "02feb20sample02aa")
+        self.assertEqual({}, self.checker.wrong)
+
+    def test_progress_saved_by_the_trial_version_still_loads(self):
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        del data["wrong"]
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(3, Checker(self.path).total)
 
     def test_excel_export(self):
         from openpyxl import Workbook
