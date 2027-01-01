@@ -3,7 +3,7 @@
   "message": "黑猫审单助手 6.0：全新界面，四个功能重新设计。可通过自动更新安装。",
   "manifest_url": "https://super-hamburger.github.io/blackcat-audit-assistant/update_manifest.json",
   "download_url": "https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v6.0.0/BlackCatAuditAssistant_Setup_6.0.0.zip",
-  "package_sha256": "",
+  "package_sha256": "2f7f793fbc2565c453fb56f44372f380091839d957228d06331f720f6eda28a5",
   "mandatory": false,
   "published_at": "2027-01-01T22:18:29+09:00",
   "release_notes": [
