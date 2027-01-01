@@ -5,14 +5,14 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, co
 
 
 project = Path.cwd()
-icon_path = project / "assets" / "icons" / "blackcat_app.ico"
+icon_path = project / "assets" / "icons" / "blackcat_desk.ico"
 datas = []
 for folder in ["assets", "data", "locales", "modules", "plugins", "updater"]:
     path = project / folder
     if not path.exists():
         continue
     for file in path.rglob("*"):
-        if file.is_file():
+        if file.is_file() and "__pycache__" not in file.parts:
             datas.append((str(file), str(file.parent.relative_to(project))))
 
 version_path = project / "version.json"
@@ -27,11 +27,11 @@ for package in ["fitz", "pymupdf"]:
     binaries += collect_dynamic_libs(package)
 
 hiddenimports = []
-for package in ["core", "modules", "fitz", "pymupdf", "openpyxl", "playwright"]:
+for package in ["core", "desk", "modules", "fitz", "pymupdf", "openpyxl", "playwright"]:
     hiddenimports += collect_submodules(package)
 
 a = Analysis(
-    ["app.py"],
+    ["desk_app.py"],
     pathex=[],
     binaries=binaries,
     datas=datas,

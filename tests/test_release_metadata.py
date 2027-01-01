@@ -6,110 +6,59 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
-from ui.main_window import APP_VERSION
-
+from desk.updates import app_version
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RELEASE_ASSET_ENV = "BLACKCAT_RELEASE_ASSET"
-RELEASE_ASSET_NAME = "BlackCatAuditAssistant_Setup_5.0.5.zip"
-RELEASE_ROOT = "BlackCatAuditAssistant"
-EXPECTED_PUBLISHED_AT = "2026-09-09T22:40:00+09:00"
-OLD_RELEASE_TEXT = ("尚未上传 GitHub", "自动更新尚不可用")
+VERSION = "6.0.0"
+RELEASE_ASSET_NAME = f"BlackCatAuditAssistant_Setup_{VERSION}.zip"
+ROOT = "BlackCatAuditAssistant"  # 5.0.5 looks for ROOT/ROOT.exe inside the package
 
 
 def load_json(relative_path):
-    with (PROJECT_ROOT / relative_path).open(encoding="utf-8") as file:
-        return json.load(file)
-
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for block in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return json.loads((PROJECT_ROOT / relative_path).read_text(encoding="utf-8"))
 
 
 class ReleaseMetadataTests(unittest.TestCase):
-    def test_v5_0_5_metadata_contract(self):
-        version = load_json("version.json")
-        changelog = load_json("data/changelog.json")
-        manifest = load_json("updater/update_manifest.example.json")
-        file_paste_module = load_json("modules/file_paste/module.json")
-        scan_check_module = load_json("modules/scan_check/module.json")
-        label_printing_module = load_json("modules/label_printing/module.json")
-        release_notes_path = PROJECT_ROOT / "docs/RELEASE_5.0.5.md"
-
-        self.assertEqual("5.0.5", APP_VERSION)
-        self.assertEqual("5.0.5", version["version"])
-        self.assertEqual("5.0.5", version["engine_version"])
-        self.assertEqual("5.0.5", version["ui_version"])
-        self.assertIn("v5.0.5", version["build"])
-        self.assertEqual("5.0.5", manifest["latest_version"])
-        self.assertEqual(
-            f"https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v5.0.5/{RELEASE_ASSET_NAME}",
-            manifest["download_url"],
-        )
-        self.assertEqual(64, len(manifest["package_sha256"]))
-        self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{64}", manifest["package_sha256"]))
-        release_notes = release_notes_path.read_text(encoding="utf-8")
-        release_notes_hash = re.search(r"SHA256：`([0-9a-f]{64})`", release_notes)
-        self.assertIsNotNone(release_notes_hash)
-        self.assertEqual(manifest["package_sha256"], release_notes_hash.group(1))
-        self.assertIn("5.0.5", release_notes)
-        self.assertIn(RELEASE_ASSET_NAME, release_notes)
-        self.assertIn("自动更新", release_notes)
-        self.assertIn("5.0.5 已正式发布", manifest["message"])
-        self.assertIn("自动更新", manifest["message"])
-        self.assertEqual(EXPECTED_PUBLISHED_AT, manifest["published_at"])
-        self.assertEqual("5.0.5", file_paste_module["version"])
-        self.assertEqual("5.0.4", scan_check_module["version"])
-        self.assertEqual("5.0.3", label_printing_module["version"])
-        self.assertEqual("V5.0.5", changelog[0]["version"])
+    def test_version_is_the_same_everywhere(self):
+        version, manifest = load_json("version.json"), load_json("updater/update_manifest.example.json")
+        changelog, notes = load_json("data/changelog.json"), (PROJECT_ROOT / f"docs/RELEASE_{VERSION}.md").read_text(encoding="utf-8")
+        self.assertEqual({VERSION}, {app_version(), version["engine_version"], version["ui_version"], manifest["latest_version"]})
+        self.assertIn(f"v{VERSION}", version["build"])
+        self.assertEqual(f"V{VERSION}", changelog[0]["version"])
+        self.assertEqual([True], [entry["current"] for entry in changelog if entry.get("current")])
         self.assertTrue(changelog[0]["current"])
-        self.assertIn("完整姓名", "".join(changelog[0]["fixed"]))
-        self.assertIn("文件粘贴", "".join(changelog[0]["improved"]))
-        self.assertEqual(1, sum(entry.get("current", False) for entry in changelog))
+        self.assertEqual(
+            f"https://github.com/Super-hamburger/blackcat-audit-assistant/releases/download/v{VERSION}/{RELEASE_ASSET_NAME}",
+            manifest["download_url"])
+        self.assertIn(RELEASE_ASSET_NAME, notes)
 
-    @unittest.skipUnless(
-        os.environ.get(RELEASE_ASSET_ENV),
-        f"set {RELEASE_ASSET_ENV} to validate a release ZIP",
-    )
-    def test_release_asset_contract_when_explicitly_requested(self):
-        package_path = Path(os.environ[RELEASE_ASSET_ENV])
-        manifest = load_json("updater/update_manifest.example.json")
-        release_notes = (PROJECT_ROOT / "docs/RELEASE_5.0.5.md").read_text(encoding="utf-8")
+    def test_package_hash_is_recorded_in_both_places(self):
+        digest = load_json("updater/update_manifest.example.json")["package_sha256"]
+        if not digest:
+            self.skipTest("not released yet")
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertIn(digest, (PROJECT_ROOT / f"docs/RELEASE_{VERSION}.md").read_text(encoding="utf-8"))
 
-        self.assertEqual(RELEASE_ASSET_NAME, package_path.name)
-        self.assertTrue(package_path.is_file(), f"Release package is required: {package_path}")
-        self.assertEqual(sha256_file(package_path), manifest["package_sha256"])
-        self.assertIn(manifest["package_sha256"], release_notes)
-
-        with ZipFile(package_path) as archive:
+    @unittest.skipUnless(os.environ.get(RELEASE_ASSET_ENV), f"set {RELEASE_ASSET_ENV} to validate a release ZIP")
+    def test_release_package(self):
+        path = Path(os.environ[RELEASE_ASSET_ENV])
+        self.assertEqual(RELEASE_ASSET_NAME, path.name)
+        digest = load_json("updater/update_manifest.example.json")["package_sha256"]
+        if digest:
+            self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest())
+        with ZipFile(path) as archive:
             names = archive.namelist()
-            top_levels = {name.split("/", 1)[0] for name in names if name}
-            self.assertEqual({RELEASE_ROOT}, top_levels)
-            self.assertEqual(
-                [f"{RELEASE_ROOT}/{RELEASE_ROOT}.exe"],
-                [name for name in names if name.endswith("/BlackCatAuditAssistant.exe")],
-            )
-            self.assertFalse(any("/output/" in f"/{name.lower()}" for name in names))
-            self.assertFalse(any("self_test" in name.lower() for name in names))
-            embedded_manifest = json.loads(
-                archive.read(
-                    f"{RELEASE_ROOT}/_internal/updater/update_manifest.example.json"
-                ).decode("utf-8")
-            )
-
-        embedded_text = json.dumps(embedded_manifest, ensure_ascii=False)
-        self.assertEqual("5.0.5", embedded_manifest["latest_version"])
-        self.assertEqual(manifest["download_url"], embedded_manifest["download_url"])
-        self.assertIn("5.0.5 已正式发布", embedded_manifest["message"])
-        self.assertIn("自动更新", embedded_manifest["message"])
-        self.assertEqual(EXPECTED_PUBLISHED_AT, embedded_manifest["published_at"])
-        self.assertEqual("", embedded_manifest["package_sha256"])
-        for obsolete_text in OLD_RELEASE_TEXT:
-            self.assertNotIn(obsolete_text, embedded_text)
+            self.assertEqual({ROOT}, {name.split("/", 1)[0] for name in names})
+            self.assertEqual([f"{ROOT}/{ROOT}.exe"], [name for name in names if name.endswith(f"/{ROOT}.exe")])
+            inside = json.loads(archive.read(f"{ROOT}/_internal/version.json"))
+            manifest = json.loads(archive.read(f"{ROOT}/_internal/updater/update_manifest.example.json"))
+        self.assertEqual((VERSION, VERSION), (inside["version"], manifest["latest_version"]))
+        self.assertTrue(manifest["manifest_url"].startswith("https://"))
+        # _internal/data and _internal/assets hold the blank defaults and the public template from the repository.
+        private = re.compile(r"(settings[^/]*|records|scan_check[^/]*)\.json$|\.(xlsx|xls|pdf|log)$", re.I)
+        self.assertEqual([], [name for name in names if private.search(name)
+                              and not name.startswith((f"{ROOT}/_internal/data/", f"{ROOT}/_internal/assets/"))])
 
 
 if __name__ == "__main__":

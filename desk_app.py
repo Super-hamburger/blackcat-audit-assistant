@@ -13,10 +13,15 @@ from desk.window import DeskWindow
 
 
 # Without an identity of its own, Windows files the window under Python and shows Python's icon.
-APP_ID = "blackcat.audit.assistant.desk"
+# The packaged program replaces 5.0.5, so it keeps that identity and its taskbar pin.
+APP_ID = "blackcat.audit.assistant" if getattr(sys, "frozen", False) else "blackcat.audit.assistant.desk"
 
 
 def main():
+    if "--self-test" in sys.argv:
+        from desk.self_test import run
+        option = "--self-test-output"
+        return run(sys.argv[sys.argv.index(option) + 1] if option in sys.argv else None)
     if sys.platform == "win32":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     app = QApplication(sys.argv)
@@ -41,6 +46,7 @@ def main():
 
     instance.activation_requested.connect(activate)
     window.show()
+    window.updater.start()
     return app.exec()
 
 

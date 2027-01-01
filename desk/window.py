@@ -1,5 +1,5 @@
 """Main window: station tabs on top, one full-size page below."""
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QHBoxLayout, QMainWindow, QMessageBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
@@ -13,7 +13,8 @@ from desk.paste_page import PastePage
 from desk.print_page import PrintPage
 from desk.scan_page import ScanPage
 from desk.sounds import SoundBoard
-from desk.widgets import Cat, Tab
+from desk.updates import Updater
+from desk.widgets import Cat, Tab, button
 from desk.zip_page import ZipPage
 
 SHARED_KEYS = ("batch_size", "auto_zip", "open_output")
@@ -35,7 +36,7 @@ class DeskWindow(QMainWindow):
         self.config, self.settings = load_settings(PathManager.data_dir())
         self.data = DataManager(PathManager.data_dir())
         self.sounds = SoundBoard(self.settings, self)
-        self.close_after_task = False
+        self.close_after_task = self.update_on_close = False
         self.setWindowTitle("黑猫审单助手")
         self.setMinimumSize(800, 620)
         self.resize(1120, 760)
@@ -47,7 +48,8 @@ class DeskWindow(QMainWindow):
         self.print = PrintPage(self.settings, self.save_settings, self.sounds, self.data)
         self.zip = ZipPage(self.settings, self.save_settings, self.sounds, self.data, AppLogger())
         self.records = RecordsPage(self.data, self.scan.checker.released_by_day)
-        self.options = SettingsPage(self.settings, self.save_settings, self.sounds)
+        self.updater = Updater(self.settings, self)
+        self.options = SettingsPage(self.settings, self.save_settings, self.sounds, self.updater)
         self.pages = {"home": self.home}
         for zone, _title in STATIONS:
             self.pages[zone] = {"paste": self.paste, "zip": self.zip, "print": self.print, "scan": self.scan}[zone]
@@ -60,6 +62,8 @@ class DeskWindow(QMainWindow):
         self.options.paste_changed.connect(self.paste.refresh)
         self.zip.task_ended.connect(self.on_task_ended)
         self.options.theme_changed.connect(self.apply_theme)
+        self.options.restart_wanted.connect(self.restart_into_update)
+        self.updater.changed.connect(self.show_update_hint)
         self.apply_theme(self.settings.get("desk_theme", "light"))
         self.go("home")
         QApplication.instance().installEventFilter(self)
@@ -85,6 +89,10 @@ class DeskWindow(QMainWindow):
                                   ("records", "记录", None), ("settings", "设置", None)]:
             if name == "records":
                 bar.addStretch()
+                self.update_hint = button("", "pill", lambda: self.go("settings"))
+                self.update_hint.hide()
+                bar.addWidget(self.update_hint, 0, Qt.AlignTop)
+                bar.addSpacing(8)
             tab = self.tabs[name] = Tab(title, zone)
             tab.clicked.connect(lambda _checked=False, n=name: self.go(n))
             bar.addWidget(tab)
@@ -153,13 +161,27 @@ class DeskWindow(QMainWindow):
         target = self.pages.get(name)
         return name if hasattr(target, "add_files") and not target.busy else None
 
+    # ---- updates ------------------------------------------------------
+    def show_update_hint(self):
+        ready = self.updater.state == "ready"
+        self.update_hint.setText("重启更新" if ready else f"新版本 {self.updater.info.get('latest_version', '')}")
+        self.update_hint.setVisible(ready or self.updater.state == "available")
+
+    def restart_into_update(self):
+        self.update_on_close = True
+        self.close()
+        if self.isVisible() and not self.close_after_task:
+            self.update_on_close = False  # the user chose to let the running task finish
+
     # ---- closing ------------------------------------------------------
     def closeEvent(self, event):
-        for page in (self.paste, self.print):
+        for page in (self.paste, self.print, self.updater):
             if page.busy:
                 page.job.wait()
         if not self.zip.busy:
             self.scan.stop()
+            if self.update_on_close:
+                self.updater.launch()
             QApplication.instance().removeEventFilter(self)
             return event.accept()
         event.ignore()

@@ -170,10 +170,12 @@ class RecordsPage(QWidget):
 class SettingsPage(QWidget):
     theme_changed = Signal(str)
     paste_changed = Signal()
+    restart_wanted = Signal()
 
-    def __init__(self, settings, save_settings, sounds):
+    def __init__(self, settings, save_settings, sounds, updater):
         super().__init__()
         self.settings, self.save_settings, self.sounds = settings, save_settings, sounds
+        self.updater = updater
         line = QHBoxLayout(self)
         line.setContentsMargins(0, 0, 0, 0)
         line.setSpacing(0)
@@ -263,8 +265,33 @@ class SettingsPage(QWidget):
             row.addWidget(choice)
         row.addStretch()
         box.addLayout(row)
+        box.addSpacing(16)
+        box.addWidget(label(f"版本 {self.updater.version}", bold=True))
+        box.addWidget(self._toggle("auto_update_check", "自动检查更新", True))
+        self.update_text = label("", role="mute", wrap=True)
+        box.addWidget(self.update_text)
+        self.update_button = button("", "pill", self._on_update)
+        box.addWidget(self.update_button, 0, Qt.AlignLeft)
+        self.updater.changed.connect(self._show_update)
+        self._show_update()
         box.addStretch()
         return panel
+
+    def _show_update(self):
+        updater = self.updater
+        self.update_text.setText(updater.text)
+        self.update_text.setVisible(bool(updater.text))
+        names = {"available": "下载新版本", "ready": "重启并更新", "checking": "请稍等", "downloading": "请稍等"}
+        self.update_button.setText(names.get(updater.state, "检查更新"))
+        self.update_button.setEnabled(updater.state not in ("checking", "downloading"))
+
+    def _on_update(self):
+        if self.updater.state == "ready":
+            self.restart_wanted.emit()
+        elif self.updater.state == "available":
+            self.updater.download()
+        else:
+            self.updater.check()
 
     def _choose_theme(self, name):
         self._save("desk_theme", name)
